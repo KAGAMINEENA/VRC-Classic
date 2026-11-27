@@ -1,0 +1,20 @@
+Bundled legacy icon artwork
+===========================
+
+The following ICO files are bundled for the Windows 98-style network
+transfer animation:
+  - w98_computer_win.ico
+  - w98_server_to_desktop.ico
+
+Source archive:
+  https://github.com/trapd00r/win95-winxp_icons
+
+The archive README identifies its contents as default icons shipped with
+Windows 95, Windows 98, Windows 2000, and Windows XP. The hourglass used in
+VRC Classic 0.3.5 is drawn as a low-resolution four-frame GDI animation and is not copied
+from this icon archive.
+
+No separate license file was present at the upstream repository path queried
+for this build. This notice records provenance and does not claim ownership
+or grant additional rights; the original Windows icon artwork remains subject
+to its original rights.

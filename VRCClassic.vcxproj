@@ -1,0 +1,97 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{28B9BFAE-9E65-4A2F-9C70-8B8A7FA74031}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>VRCClassic</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.19041.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType><UseDebugLibraries>true</UseDebugLibraries><PlatformToolset>v142</PlatformToolset><CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType><UseDebugLibraries>false</UseDebugLibraries><PlatformToolset>v142</PlatformToolset><WholeProgramOptimization>true</WholeProgramOptimization><CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings" />
+  <ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'"><Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" /></ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'"><Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" /></ImportGroup>
+  <PropertyGroup Label="UserMacros">
+    <TC_WITH_TOXCORE Condition="'$(TC_WITH_TOXCORE)'==''">true</TC_WITH_TOXCORE>
+  </PropertyGroup>
+  <PropertyGroup><OutDir>$(ProjectDir)bin\$(Configuration)\</OutDir><IntDir>$(ProjectDir)obj\$(Configuration)\</IntDir><TargetName>VRCClassic</TargetName></PropertyGroup>
+  <PropertyGroup>
+    <ToxCoreBuildDir>$(IntDir)ToxCore</ToxCoreBuildDir>
+    <ToxCoreSourceDir>$(ToxCoreBuildDir)\_deps\vrc_toxcore_025-src</ToxCoreSourceDir>
+    <VcpkgRootResolved Condition="'$(VCPKG_ROOT)'!=''">$(VCPKG_ROOT)</VcpkgRootResolved>
+    <VcpkgRootResolved Condition="'$(VcpkgRootResolved)'==''">$(LOCALAPPDATA)\vcpkg</VcpkgRootResolved>
+    <!-- Match the CMake generator to the Visual Studio instance that is building this project. -->
+    <ToxCoreCMakeGenerator Condition="'$(VisualStudioVersion)'=='16.0'">Visual Studio 16 2019</ToxCoreCMakeGenerator>
+    <ToxCoreCMakeGenerator Condition="'$(VisualStudioVersion)'=='17.0'">Visual Studio 17 2022</ToxCoreCMakeGenerator>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'"><ToxCoreVcpkgLibDir>$(ToxCoreBuildDir)\vcpkg_installed\x64-windows-static-md\debug\lib</ToxCoreVcpkgLibDir></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'"><ToxCoreVcpkgLibDir>$(ToxCoreBuildDir)\vcpkg_installed\x64-windows-static-md\lib</ToxCoreVcpkgLibDir></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'"><PThreads4WLibName>pthreadVC3d.lib</PThreads4WLibName></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'"><PThreads4WLibName>pthreadVC3.lib</PThreads4WLibName></PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile><WarningLevel>Level4</WarningLevel><SDLCheck>true</SDLCheck><PreprocessorDefinitions>UNICODE;_UNICODE;WINVER=0x0601;_WIN32_WINNT=0x0601;_WIN32_IE=0x0600;%(PreprocessorDefinitions)</PreprocessorDefinitions><ConformanceMode>true</ConformanceMode><LanguageStandard>stdcpp17</LanguageStandard><AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions></ClCompile>
+    <Link><SubSystem>Windows</SubSystem><GenerateDebugInformation>true</GenerateDebugInformation><AdditionalDependencies>comctl32.lib;winhttp.lib;uxtheme.lib;shell32.lib;advapi32.lib;winmm.lib;comdlg32.lib;gdiplus.lib;ole32.lib;crypt32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile><WarningLevel>Level4</WarningLevel><FunctionLevelLinking>true</FunctionLevelLinking><IntrinsicFunctions>true</IntrinsicFunctions><SDLCheck>true</SDLCheck><PreprocessorDefinitions>UNICODE;_UNICODE;WINVER=0x0601;_WIN32_WINNT=0x0601;_WIN32_IE=0x0600;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions><ConformanceMode>true</ConformanceMode><LanguageStandard>stdcpp17</LanguageStandard><AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions></ClCompile>
+    <Link><SubSystem>Windows</SubSystem><EnableCOMDATFolding>true</EnableCOMDATFolding><OptimizeReferences>true</OptimizeReferences><GenerateDebugInformation>true</GenerateDebugInformation><AdditionalDependencies>comctl32.lib;winhttp.lib;uxtheme.lib;shell32.lib;advapi32.lib;winmm.lib;comdlg32.lib;gdiplus.lib;ole32.lib;crypt32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(TC_WITH_TOXCORE)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>TC_WITH_TOXCORE=1;TC_TOXCORE_SOURCE_TREE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ToxCoreSourceDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(ToxCoreBuildDir)\toxcore-lib\$(Configuration);$(ToxCoreVcpkgLibDir);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>toxcore_static.lib;libsodium.lib;$(PThreads4WLibName);iphlpapi.lib;ws2_32.lib;bcrypt.lib;crypt32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup><ClCompile Include="src\VRCClassic.cpp" /><ClCompile Include="TC\TCModule.cpp" /></ItemGroup>
+  <ItemGroup><ClInclude Include="TC\TCModule.h" /><ClInclude Include="TC\TCBioMarker.h" /></ItemGroup>
+  <ItemGroup>
+    <Content Include="assets\w98_computer_win.ico"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="assets\w98_server_to_desktop.ico"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="sounds\builtin\friend_request.wav"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="sounds\builtin\invite.wav"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="sounds\builtin\invite_response.wav"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="sounds\builtin\request_invite.wav"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="sounds\builtin\request_invite_response.wav"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="sounds\builtin\boop.wav"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="TC\sounds\message.wav"><Link>TC\sounds\message.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="TC\sounds\message_in.wav"><Link>TC\sounds\message_in.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="TC\sounds\message_out.wav"><Link>TC\sounds\message_out.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="TC\sounds\call_out.wav"><Link>TC\sounds\call_out.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="TC\sounds\call_in.wav"><Link>TC\sounds\call_in.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="TC\sounds\call_error.wav"><Link>TC\sounds\call_error.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="TC\sounds\message_error.wav"><Link>TC\sounds\message_error.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="TC\sounds\incoming_call.wav"><Link>TC\sounds\incoming_call.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+    <Content Include="TC\sounds\outgoing_call.wav"><Link>TC\sounds\outgoing_call.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+  </ItemGroup>
+  <Target Name="BuildIntegratedToxCore" BeforeTargets="PrepareForBuild" Condition="'$(TC_WITH_TOXCORE)'=='true'">
+    <Error Condition="'$(VCPKG_ROOT)'!='' and !Exists('$(VcpkgRootResolved)\scripts\buildsystems\vcpkg.cmake')" Text="VCPKG_ROOT is set, but it does not contain scripts\buildsystems\vcpkg.cmake. Correct VCPKG_ROOT or clear it to use the automatic LocalAppData installation." />
+    <Exec WorkingDirectory="$(ProjectDir)" UseUtf8Encoding="Always" Command="git clone --depth 1 https://github.com/microsoft/vcpkg.git &quot;$(VcpkgRootResolved)&quot;" Condition="'$(VCPKG_ROOT)'=='' and !Exists('$(VcpkgRootResolved)\scripts\buildsystems\vcpkg.cmake')" />
+    <Error Condition="!Exists('$(VcpkgRootResolved)\scripts\buildsystems\vcpkg.cmake')" Text="vcpkg bootstrap source was not found. Install Git, or set VCPKG_ROOT to an existing vcpkg folder." />
+    <Exec WorkingDirectory="$(VcpkgRootResolved)" UseUtf8Encoding="Always" Command="call &quot;$(VcpkgRootResolved)\bootstrap-vcpkg.bat&quot; -disableMetrics" Condition="!Exists('$(VcpkgRootResolved)\vcpkg.exe')" />
+    <Error Condition="!Exists('$(VcpkgRootResolved)\vcpkg.exe')" Text="vcpkg.exe was not created. Check the vcpkg bootstrap output and try again." />
+    <Error Condition="!Exists('$(ProjectDir)TC\toxcore-build\CMakeLists.txt')" Text="TC ToxCore CMake source is missing: TC\toxcore-build\CMakeLists.txt. Re-extract the complete VRC Classic source archive." />
+    <Error Condition="!Exists('$(ProjectDir)vcpkg.json')" Text="vcpkg.json is missing. Re-extract the complete VRC Classic source archive." />
+    <MakeDir Directories="$(ToxCoreBuildDir)" />
+    <Error Condition="'$(ToxCoreCMakeGenerator)'==''" Text="Unsupported Visual Studio version '$(VisualStudioVersion)'. Use Visual Studio 2019 or 2022 with the v142 toolset installed." />
+    <!-- Use project-relative source/build paths so non-ASCII parent folders never have to pass through cmd.exe arguments. -->
+    <Exec WorkingDirectory="$(ProjectDir)" UseUtf8Encoding="Always" Command="cmake -S &quot;TC\toxcore-build&quot; -B &quot;obj\$(Configuration)\ToxCore&quot; -G &quot;$(ToxCoreCMakeGenerator)&quot; -A x64 -T v142 -DCMAKE_TOOLCHAIN_FILE=&quot;$(VcpkgRootResolved)\scripts\buildsystems\vcpkg.cmake&quot; -DVCPKG_MANIFEST_DIR=&quot;$(ProjectDir).&quot; -DVCPKG_INSTALLED_DIR=&quot;$(ProjectDir)obj\$(Configuration)\ToxCore\vcpkg_installed&quot; -DVCPKG_HOST_TRIPLET=x64-windows -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DVCPKG_OVERLAY_TRIPLETS=&quot;$(ProjectDir)triplets&quot; -DVCPKG_PLATFORM_TOOLSET=v142" />
+    <Exec WorkingDirectory="$(ProjectDir)" UseUtf8Encoding="Always" Command="cmake --build &quot;obj\$(Configuration)\ToxCore&quot; --config $(Configuration) --target toxcore_static" />
+  </Target>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
+</Project>

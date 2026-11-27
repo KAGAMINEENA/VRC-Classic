@@ -1,0 +1,12 @@
+{
+  "name": "vrc-classic",
+  "version-string": "0.5.46",
+  "dependencies": [
+    "libsodium",
+    {
+      "name": "pkgconf",
+      "host": true
+    },
+    "pthreads"
+  ]
+}
