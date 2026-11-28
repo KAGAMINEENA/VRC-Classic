@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <windows.h>
 
 #ifdef __cplusplus
@@ -15,6 +15,7 @@ void VRCClassicTC_DestroyPage(HWND page);
 // Copies the currently initialized TC address into caller-owned buffer.
 int VRCClassicTC_GetIdentityId(wchar_t* idOut, unsigned int idCapacity);
 void VRCClassicTC_NotifySettingsChanged();
+void VRCClassicTC_SetTheme(int themeId);
 
 // Host-owned VRChat profile bridge. These callbacks run on TC's worker thread,
 // never on the TC or main UI thread. Return values:

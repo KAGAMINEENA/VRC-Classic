@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(VRCClassic LANGUAGES C CXX)
+project(VRCClassic LANGUAGES C CXX RC)
 
 if(NOT WIN32)
   message(FATAL_ERROR "VRC Classic is a Windows-only Win32 application.")
@@ -14,7 +14,19 @@ add_executable(VRCClassic WIN32
   src/VRCClassic.cpp
   TC/TCModule.cpp
   TC/TCModule.h
-  TC/TCBioMarker.h)
+  TC/TCBioMarker.h
+  VRCClassicTheme.h
+  VRCClassicStorage.h
+  resource.h
+  VRCClassic.rc
+  assets/VALENTINE.bin
+  assets/VALENTINE_WATERMARK.png
+  assets/VALENTINE_BUTTON.png
+  assets/VALENTINE_MENU.png
+  assets/VALENTINE_HEADER.png
+  assets/valentine_app.ico
+  assets/VALENTINE_TRANSFER_COMPUTER.png
+  assets/VALENTINE_TRANSFER_SERVER.png)
 target_compile_features(VRCClassic PRIVATE cxx_std_17)
 target_compile_definitions(VRCClassic PRIVATE UNICODE _UNICODE WINVER=0x0601 _WIN32_WINNT=0x0601 _WIN32_IE=0x0600)
 target_link_libraries(VRCClassic PRIVATE comctl32 winhttp uxtheme shell32 advapi32 crypt32 gdiplus ole32 winmm comdlg32 bcrypt)

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
@@ -58,7 +58,9 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup><ClCompile Include="src\VRCClassic.cpp" /><ClCompile Include="TC\TCModule.cpp" /></ItemGroup>
-  <ItemGroup><ClInclude Include="TC\TCModule.h" /><ClInclude Include="TC\TCBioMarker.h" /></ItemGroup>
+  <ItemGroup><ResourceCompile Include="VRCClassic.rc" /></ItemGroup>
+  <ItemGroup><ClInclude Include="TC\TCModule.h" /><ClInclude Include="TC\TCBioMarker.h" /><ClInclude Include="VRCClassicTheme.h" /><ClInclude Include="VRCClassicStorage.h" /><ClInclude Include="resource.h" /></ItemGroup>
+  <ItemGroup><None Include="assets\VALENTINE.bin" /><None Include="assets\VALENTINE.original.res" /><None Include="assets\VALENTINE_WATERMARK.png" /><None Include="assets\VALENTINE_BUTTON.png" /><None Include="assets\VALENTINE_MENU.png" /><None Include="assets\VALENTINE_HEADER.png" /><None Include="assets\valentine_app.ico" /><None Include="assets\valentine_app_0556.ico" /><None Include="assets\valentine_app_preview.png" /><None Include="assets\VALENTINE_TRANSFER_COMPUTER.png" /><None Include="assets\VALENTINE_TRANSFER_SERVER.png" /><None Include="assets\VALENTINE_ASSETS_PREVIEW.jpg" /></ItemGroup>
   <ItemGroup>
     <Content Include="assets\w98_computer_win.ico"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
     <Content Include="assets\w98_server_to_desktop.ico"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>

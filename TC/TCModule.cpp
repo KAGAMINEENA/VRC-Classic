@@ -1,4 +1,4 @@
-﻿#define UNICODE
+#define UNICODE
 #define _UNICODE
 #define WINVER 0x0601
 #define _WIN32_WINNT 0x0601
@@ -6,8 +6,11 @@
 #define NOMINMAX
 #include "TCModule.h"
 #include "TCBioMarker.h"
+#include "../VRCClassicTheme.h"
+#include "../VRCClassicStorage.h"
 #include <windows.h>
 #include <commctrl.h>
+#include <uxtheme.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <commdlg.h>
@@ -33,6 +36,9 @@
 #include <cwctype>
 #include <cstring>
 #include <ctime>
+
+extern "C" void VRCClassicApplyThemeToControls(HWND root, int themeId);
+extern "C" void VRCClassicPaintThemeBackground(HDC dc, const RECT* rc, int themeId);
 
 #ifdef TC_WITH_TOXCORE
 #ifdef TC_TOXCORE_SOURCE_TREE
@@ -95,6 +101,8 @@ HWND gContactFrame = nullptr, gChatFrame = nullptr;
 HWND gToxId = nullptr, gCopyId = nullptr, gStatus = nullptr, gCall = nullptr, gSoundSettings = nullptr;
 HWND gBioStatus = nullptr, gBioPreview = nullptr, gBioCheckAdd = nullptr, gBioOpen = nullptr, gBioCopy = nullptr, gBioDisable = nullptr;
 HFONT gFont = nullptr;
+int gThemeId = VRC_THEME_CLASSIC;
+HBRUSH gThemeWindowBrush = nullptr, gThemeSurfaceBrush = nullptr;
 int gActiveTab = kTabPrivate;
 std::wstring gAccountId, gUsername;
 std::wstring gDataDirectory, gSavedataPath, gConsentPath, gSoundProfilePath, gGroupListPath, gBioSettingsPath, gTcSettingsPath, gFriendLinksPath;
@@ -243,10 +251,25 @@ void openOwnVrchatProfile(HWND owner) {
     ShellExecuteW(owner, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-void persistBioDetectionDisabled(bool disabled) {
+bool persistBioDetectionDisabled(bool disabled) {
+    if (gBioSettingsPath.empty() || !WritePrivateProfileStringW(L"ProfileLink", L"DisableBioDetection", disabled ? L"1" : L"0", gBioSettingsPath.c_str())) {
+        if (gBioStatus) SetWindowTextW(gBioStatus, L"無法保存 Bio 設定：TC 本機資料夾不可寫入。請檢查 LocalAppData\\VRCClassic\\TC 的權限；設定未變更。");
+        return false;
+    }
+    if (!WritePrivateProfileStringW(nullptr, nullptr, nullptr, gBioSettingsPath.c_str())) {
+        if (gBioStatus) SetWindowTextW(gBioStatus, L"Bio 設定已提交但無法確認寫入磁碟；為避免狀態不一致，請重新啟動後檢查。");
+        return false;
+    }
+    wchar_t verify[8]{};
+    GetPrivateProfileStringW(L"ProfileLink", L"DisableBioDetection", L"?", verify, static_cast<DWORD>(std::size(verify)), gBioSettingsPath.c_str());
+    const bool stored = wcscmp(verify, disabled ? L"1" : L"0") == 0;
+    if (!stored) {
+        if (gBioStatus) SetWindowTextW(gBioStatus, L"Bio 設定寫入驗證失敗；設定未套用。");
+        return false;
+    }
     gBioAutoDetectionDisabled = disabled;
-    WritePrivateProfileStringW(L"ProfileLink", L"DisableBioDetection", disabled ? L"1" : L"0", gBioSettingsPath.c_str());
     updateBioPanel();
+    return true;
 }
 
 void appendLog(const std::wstring& message) {
@@ -256,6 +279,7 @@ void appendLog(const std::wstring& message) {
 }
 
 std::mutex gScanDiagnosticMutex;
+std::atomic<bool> gScanDiagnosticFailureReported{ false };
 void appendScanDiagnostic(const std::wstring& message) {
     if (gDataDirectory.empty() || message.empty()) return;
     std::lock_guard<std::mutex> lock(gScanDiagnosticMutex);
@@ -269,11 +293,19 @@ void appendScanDiagnostic(const std::wstring& message) {
     const std::wstring path = gDataDirectory + L"\\friend-bio-diagnostics.log";
     HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (!gScanDiagnosticFailureReported.exchange(true))
+            postEvent(2, L"掃描診斷檔無法建立／開啟：" + path + L"（Windows 錯誤 " + std::to_wstring(error) + L"）。請檢查資料夾權限。", 0);
+        return;
+    }
     DWORD written = 0;
-    WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
-    FlushFileBuffers(file);
+    const BOOL writeOk = WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) &&
+        written == line.size() && FlushFileBuffers(file);
+    const DWORD error = writeOk ? ERROR_SUCCESS : GetLastError();
     CloseHandle(file);
+    if (!writeOk && !gScanDiagnosticFailureReported.exchange(true))
+        postEvent(2, L"掃描診斷檔寫入失敗：" + path + L"（Windows 錯誤 " + std::to_wstring(error) + L"）。", 0);
 }
 
 void showBioInsufficientSpaceChoice(HWND hwnd, const std::wstring& bio) {
@@ -299,45 +331,83 @@ void showBioInsufficientSpaceChoice(HWND hwnd, const std::wstring& bio) {
             MessageBoxW(hwnd, L"複製失敗。請稍後再試，或使用 TC 頁面上方的「複製 TC 標記」按鈕。", L"VRC Classic — TC", MB_OK | MB_ICONWARNING);
     } else if (choice == IDCANCEL) {
         if (gBioDisable) SendMessageW(gBioDisable, BM_SETCHECK, BST_CHECKED, 0);
-        persistBioDetectionDisabled(true);
-        appendLog(L"使用者選擇不使用簡介自動辨識；TC 仍可透過手動 TC ID 聯絡人。");
+        if (persistBioDetectionDisabled(true))
+            appendLog(L"使用者選擇不使用簡介自動辨識；TC 仍可透過手動 TC ID 聯絡人。");
     }
 }
 
-std::wstring safeComponent(std::wstring value) {
-    if (value.empty()) return L"default";
-    for (wchar_t& c : value) {
-        if (c < 32 || c == L'<' || c == L'>' || c == L':' || c == L'"' || c == L'/' || c == L'\\' || c == L'|' || c == L'?' || c == L'*') c = L'_';
+std::wstring formatPathError(const std::wstring& path, DWORD error) {
+    wchar_t message[512]{};
+    const DWORD length = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, error, 0, message, static_cast<DWORD>(std::size(message)), nullptr);
+    std::wstring result = L"無法建立／存取資料夾：" + path + L"（Windows 錯誤 " + std::to_wstring(error) + L"）";
+    if (length) { result += L"："; result += message; }
+    return result;
+}
+
+void migrateLegacyTcFiles(const std::wstring& localAccountDir, const std::wstring& accountComponent) {
+    wchar_t roaming[MAX_PATH]{};
+    if (SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, roaming) != S_OK || !roaming[0]) return;
+    const std::wstring legacyDir = std::wstring(roaming) + L"\\VRCClassic\\TC\\" + accountComponent;
+    const std::wstring pattern = legacyDir + L"\\*";
+    WIN32_FIND_DATAW findData{};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &findData);
+    if (find == INVALID_HANDLE_VALUE) return; // no prior data, or old Roaming tree is inaccessible
+    do {
+        if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (findData.cFileName[0] == L'.') continue;
+        const std::wstring source = legacyDir + L"\\" + findData.cFileName;
+        const std::wstring destination = localAccountDir + L"\\" + findData.cFileName;
+        if (GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        // Copy without replacing anything already written by the newer host.
+        // The old files remain intact as a rollback copy.
+        if (CopyFileW(source.c_str(), destination.c_str(), TRUE)) {
+            const DWORD copiedAttributes = GetFileAttributesW(destination.c_str());
+            if (copiedAttributes != INVALID_FILE_ATTRIBUTES && (copiedAttributes & FILE_ATTRIBUTE_READONLY))
+                SetFileAttributesW(destination.c_str(), copiedAttributes & ~FILE_ATTRIBUTE_READONLY);
+        }
+    } while (FindNextFileW(find, &findData));
+    FindClose(find);
+}
+
+bool initializePaths(std::wstring* errorOut = nullptr) {
+    const std::wstring component = VrcClassicSafeStorageComponent(gAccountId);
+    std::wstring accountDir;
+    DWORD error = ERROR_SUCCESS;
+    if (!VrcClassicGetWritableTcAccountDirectory(gAccountId, accountDir, &error)) {
+        if (errorOut) *errorOut = formatPathError(L"LocalAppData／使用者設定檔根目錄\\VRCClassic\\TC\\" + component, error) +
+            L"；LocalAppData 與使用者設定檔根目錄都無法通過實際寫入測試，TC 已停止初始化。為保護防重複紀錄，不會使用可能遭清理的 TEMP 資料夾。請檢查 Windows ACL、受控資料夾存取及安全軟體。";
+        return false;
     }
-    if (value == L"." || value == L"..") return L"default";
-    return value;
-}
 
-void ensureDirectory(const std::wstring& path) {
-    CreateDirectoryW(path.c_str(), nullptr);
-}
-
-void initializePaths() {
-    wchar_t appData[MAX_PATH]{};
-    if (SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appData) != S_OK) wcscpy_s(appData, L".");
-    const std::wstring root = std::wstring(appData) + L"\\VRCClassic";
-    const std::wstring tc = root + L"\\TC";
-    gDataDirectory = tc + L"\\" + safeComponent(gAccountId);
-    ensureDirectory(root); ensureDirectory(tc); ensureDirectory(gDataDirectory);
+    gDataDirectory = accountDir;
     gSavedataPath = gDataDirectory + L"\\tc-identity.dpapi";
-    // v2 re-consent is required because TC now optionally reads the account's
-    // own Bio and can update it only after a separate explicit confirmation.
     gConsentPath = gDataDirectory + L"\\tc-consent-v3.txt";
     gSoundProfilePath = gDataDirectory + L"\\sounds.ini";
     gBioSettingsPath = gDataDirectory + L"\\profile-link.ini";
     gGroupListPath = gDataDirectory + L"\\public-groups.txt";
     gTcSettingsPath = gDataDirectory + L"\\tc-settings.ini";
     gFriendLinksPath = gDataDirectory + L"\\friend-links.ini";
+
+    // Import existing data only when it does not yet exist in the resolved
+    // writable location. This also migrates old Roaming AppData files.
+    migrateLegacyTcFiles(gDataDirectory, component);
+
+    const DWORD attributes = GetFileAttributesW(gBioSettingsPath.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesW(gBioSettingsPath.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+    HANDLE guardProbe = CreateFileW(gBioSettingsPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (guardProbe == INVALID_HANDLE_VALUE) {
+        const DWORD openError = GetLastError();
+        if (errorOut) *errorOut = formatPathError(gBioSettingsPath, openError) + L"；profile-link.ini 無法以讀寫方式開啟。";
+        return false;
+    }
+    CloseHandle(guardProbe);
 #ifdef TC_WITH_TOXCORE
-    // Apply a previously saved privacy preference even if settings were
-    // changed before the TC page had been opened in this process.
     clearPersistedVrchatDisplayNames();
 #endif
+    return true;
 }
 
 bool writeBytesAtomic(const std::wstring& path, const std::vector<uint8_t>& bytes) {
@@ -753,10 +823,16 @@ void bioScanWorker() {
                         L" 筆候選，已排入 TC 核心實際新增；稍後會顯示新增／失敗數量。";
                     if (error[0]) summary += L" " + std::wstring(error);
                     const std::wstring diagnostic(error);
-                    if ((diagnostic.find(L"Profile API 失敗") != std::wstring::npos &&
-                         diagnostic.find(L"Profile API 失敗 0 次") == std::wstring::npos) ||
-                        diagnostic.find(L"端點有") != std::wstring::npos) retrySoon = true;
-                    appendScanDiagnostic(L"掃描候選=" + std::to_wstring(count) +
+                    const size_t apiFailurePos = diagnostic.find(L"API 失敗 ");
+                    bool apiFailures = false;
+                    if (apiFailurePos != std::wstring::npos) {
+                        const size_t digitPos = apiFailurePos + wcslen(L"API 失敗 ");
+                        apiFailures = digitPos >= diagnostic.size() || diagnostic[digitPos] != L'0' ||
+                            (digitPos + 1 < diagnostic.size() && diagnostic[digitPos + 1] >= L'0' && diagnostic[digitPos + 1] <= L'9');
+                    }
+                    if (apiFailures || diagnostic.find(L"端點有") != std::wstring::npos) retrySoon = true;
+                    appendScanDiagnostic(L"掃描摘要：" + std::wstring(error) +
+                        L"；候選=" + std::to_wstring(count) +
                         L"；轉交 Tox 的資料列=" + std::to_wstring(payloadRecords));
                     postEvent(2, summary, static_cast<uint32_t>(count));
                 }
@@ -1143,6 +1219,7 @@ void toxWorker() {
     }
     saveTox(tox);
     postEvent(1, L"TC 通訊核心已啟動。私人訊息及公開群組可用；語音電話尚未啟用。", 0);
+    postEvent(2, L"TC 本機資料夾（身分、Bio 防重複紀錄及掃描診斷）：" + gDataDirectory, 0);
     gStopBioScan.store(false);
     if (!gBioScanThread.joinable()) {
         try { gBioScanThread = std::thread(bioScanWorker); }
@@ -1653,6 +1730,29 @@ void sendMessageFromUi() {
 
 LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+    case WM_ERASEBKGND: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        VRCClassicPaintThemeBackground(dc, &rc, gThemeId);
+        return 1;
+    }
+    case WM_CTLCOLORMSGBOX:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSCROLLBAR: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(gThemeId);
+        const bool content = message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX ||
+            message == WM_CTLCOLORBTN || message == WM_CTLCOLORSCROLLBAR;
+        SetTextColor(dc, palette.text);
+        SetBkColor(dc, content ? palette.surface : palette.window);
+        SetBkMode(dc, message == WM_CTLCOLORSTATIC ? TRANSPARENT : OPAQUE);
+        HBRUSH brush = content ? gThemeSurfaceBrush : gThemeWindowBrush;
+        if (brush) return reinterpret_cast<LRESULT>(brush);
+        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+    }
     case WM_CREATE: {
         { std::lock_guard<std::mutex> lock(gEventMutex); gMain = hwnd; }
         gFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
@@ -1741,7 +1841,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case IDC_BIO_DISABLE:
             if (HIWORD(wParam) == BN_CLICKED) {
                 const bool disabled = SendMessageW(gBioDisable, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                persistBioDetectionDisabled(disabled);
+                if (!persistBioDetectionDisabled(disabled)) {
+                    SendMessageW(gBioDisable, BM_SETCHECK, gBioAutoDetectionDisabled ? BST_CHECKED : BST_UNCHECKED, 0);
+                    appendLog(L"Bio 設定未變更：無法完成本機持久化寫入。");
+                    return 0;
+                }
                 if (disabled) {
                     appendLog(L"已停用本人 VRChat Bio 標記檢查與更新。TC 私人／公開聊天室仍可使用；好友 Bio 背景掃描可在「程式設定 → TC 通訊」獨立管理。");
                 } else {
@@ -2025,6 +2129,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 #ifdef TC_WITH_TOXCORE
         stopToxWorker();
 #endif
+        if (gThemeWindowBrush) { DeleteObject(gThemeWindowBrush); gThemeWindowBrush = nullptr; }
+        if (gThemeSurfaceBrush) { DeleteObject(gThemeSurfaceBrush); gThemeSurfaceBrush = nullptr; }
         if (destroyedPage) {
             MSG pending{};
             while (PeekMessageW(&pending, destroyedPage, WM_TC_EVENT, WM_TC_EVENT, PM_REMOVE))
@@ -2047,6 +2153,24 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
 } // namespace
 
+extern "C" void VRCClassicTC_SetTheme(int themeId) {
+    gThemeId = themeId == VRC_THEME_VALENTINE ? VRC_THEME_VALENTINE : VRC_THEME_CLASSIC;
+    const VrcThemePalette palette = VrcClassicGetThemePalette(gThemeId);
+    if (gThemeWindowBrush) DeleteObject(gThemeWindowBrush);
+    if (gThemeSurfaceBrush) DeleteObject(gThemeSurfaceBrush);
+    gThemeWindowBrush = CreateSolidBrush(palette.window);
+    gThemeSurfaceBrush = CreateSolidBrush(palette.surface);
+    if (gMain && IsWindow(gMain)) {
+        InvalidateRect(gMain, nullptr, TRUE);
+        EnumChildWindows(gMain, [](HWND child, LPARAM enable) -> BOOL {
+            SetWindowTheme(child, enable ? L"" : nullptr, enable ? L"" : nullptr);
+            InvalidateRect(child, nullptr, TRUE);
+            return TRUE;
+        }, gThemeId == VRC_THEME_VALENTINE ? TRUE : FALSE);
+        VRCClassicApplyThemeToControls(gMain, gThemeId);
+    }
+}
+
 extern "C" HWND VRCClassicTC_CreatePage(HWND parent, HINSTANCE instance, HFONT hostFont,
     const wchar_t* accountId, const wchar_t* username) {
     if (!parent || !IsWindow(parent) || !accountId || !*accountId) return nullptr;
@@ -2059,7 +2183,11 @@ extern "C" HWND VRCClassicTC_CreatePage(HWND parent, HINSTANCE instance, HFONT h
     gUsername = username ? username : L"";
     gFont = hostFont ? hostFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     try {
-        initializePaths();
+        std::wstring pathError;
+        if (!initializePaths(&pathError)) {
+            MessageBoxW(parent, pathError.c_str(), L"VRC Classic — TC 儲存位置錯誤", MB_OK | MB_ICONERROR);
+            return nullptr;
+        }
 #ifdef TC_WITH_TOXCORE
         if (!hasConsent()) {
             const wchar_t* warning =
@@ -2097,6 +2225,7 @@ extern "C" HWND VRCClassicTC_CreatePage(HWND parent, HINSTANCE instance, HFONT h
         HWND page = CreateWindowExW(WS_EX_CONTROLPARENT, kClassName, L"",
             WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0, 0, 0, 0, parent, nullptr, gModuleInstance, nullptr);
+        if (page && gThemeId == VRC_THEME_VALENTINE) VRCClassicApplyThemeToControls(page, gThemeId);
         return page;
     } catch (...) {
         return nullptr;

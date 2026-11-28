@@ -8,6 +8,7 @@
 #endif
 
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #ifndef LVSIL_GROUPHEADER
 #define LVSIL_GROUPHEADER 3
@@ -26,6 +27,8 @@
 #include <gdiplus.h>
 #include "../TC/TCModule.h"
 #include "../TC/TCBioMarker.h"
+#include "../VRCClassicTheme.h"
+#include "../resource.h"
 #ifdef min
 #undef min
 #endif
@@ -61,6 +64,7 @@
 #include <variant>
 #include <utility>
 #include <vector>
+#include "../VRCClassicStorage.h"
 #include <deque>
 #include <random>
 #include <ctime>
@@ -87,6 +91,7 @@ constexpr UINT WM_APP_RESULT_APPLY = WM_APP + 12;
 constexpr UINT WM_APP_BACKGROUND_RESULT = WM_APP + 13;
 constexpr UINT_PTR IDT_TRANSFER_FLOW = 20;
 constexpr UINT_PTR IDT_AUTO_REFRESH = 21;
+constexpr UINT_PTR IDT_THEME_DISCOVERY = 26;
 constexpr UINT_PTR IDT_NOTIFICATION_POPUP = 22;
 constexpr UINT WM_APP_TRAY_CALLBACK = WM_APP + 14;
 constexpr UINT WM_APP_SAVE_COLUMNS = WM_APP + 15;
@@ -818,6 +823,7 @@ int gUiLanguage = 0; // 0=Traditional Chinese, 1=Japanese, 2=Korean, 3=English
 int gLanguageMode = 0; // 0=Windows system, 1=zh-TW, 2=ja, 3=ko, 4=en
 HIMAGELIST gCompactListImageList = nullptr;
 HWND gMain = nullptr, gTree = nullptr, gList = nullptr, gUser = nullptr, gPass = nullptr, gLogin = nullptr;
+HHOOK gThemeCbtHook = nullptr;
 HWND gTcPage = nullptr;
 bool gTcPageActive = false;
 std::string gTcPageAccountId;
@@ -842,6 +848,10 @@ HWND gTransferPanel = nullptr;
 HFONT gFont = nullptr;
 std::wstring gUiFontFace = L"MS Shell Dlg";
 HICON gComputerIcon = nullptr, gServerIcon = nullptr;
+HICON gAppIconLarge = nullptr, gAppIconSmall = nullptr;
+HICON gAppIconValentineLarge = nullptr, gAppIconValentineSmall = nullptr;
+HICON gAppIconLegacyLarge = nullptr, gAppIconLegacySmall = nullptr;
+int gAppIconStyle = 1; // 0 = icon used in 0.5.56, 1 = current red-heart icon
 unsigned gTransferFrame = 0;
 TransferPhase gTransferPhase = TransferPhase::Idle;
 DWORD gTransferPhaseTick = 0;
@@ -1030,25 +1040,8 @@ std::mutex gTcBioWriteGuardMutex;
 
 std::wstring tcBioWriteGuardIniPath(const std::wstring& accountId) {
     if (!isSafeVrchatUserId(accountId)) return L"";
-    // Keep the write-guard out of Roaming AppData. Some managed Windows
-    // profiles redirect/lock that tree; LocalAppData is the per-user writable
-    // location intended for machine-local state. Do not change the Tox identity
-    // storage path (which remains in the existing Roaming profile directory).
-    wchar_t localAppData[MAX_PATH]{};
-    if (SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localAppData) != S_OK || !localAppData[0])
-        return L"";
-    const std::wstring root = std::wstring(localAppData) + L"\\VRCClassic";
-    const std::wstring tcRoot = root + L"\\TC";
-    const std::wstring accountDir = tcRoot + L"\\" + accountId;
-    auto ensureDir = [](const std::wstring& path) -> bool {
-        if (CreateDirectoryW(path.c_str(), nullptr)) return true;
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            const DWORD attr = GetFileAttributesW(path.c_str());
-            return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        }
-        return false;
-    };
-    if (!ensureDir(root) || !ensureDir(tcRoot) || !ensureDir(accountDir)) return L"";
+    std::wstring accountDir;
+    if (!VrcClassicGetWritableTcAccountDirectory(accountId, accountDir, nullptr)) return L"";
     return accountDir + L"\\profile-link.ini";
 }
 
@@ -1452,6 +1445,8 @@ extern "C" int VRCClassicHost_ScanFriendsForTc(const wchar_t* accountId,
         std::wstring records;
         std::set<std::wstring> emittedIds;
         size_t profileRequests = 0, bioReadable = 0, bioMissing = 0, profileErrors = 0, matched = 0;
+        size_t profileEndpointBioCount = 0, userEndpointBioCount = 0;
+        size_t profileEndpointMarkerCount = 0, userEndpointMarkerCount = 0;
         std::wstring lastProfileError;
         bool truncated = false;
         for (const Json& friendUser : friends) {
@@ -1459,77 +1454,90 @@ extern "C" int VRCClassicHost_ScanFriendsForTc(const wchar_t* accountId,
             if (userId.empty() || userId.rfind("usr_", 0) != 0) continue;
             bool foundBio = false;
             std::wstring bio = extractBioText(friendUser, foundBio);
-            // Friend-list payloads may contain an empty placeholder Bio while
-            // the public profile endpoint has the actual profile content.
             if (foundBio && bio.empty()) foundBio = false;
             std::wstring displayName = extractFriendDisplayName(friendUser);
 
-            std::wstring listBioAddress;
-            const bool listBioHasMarker = foundBio && findTcAddressInBio(bio, listBioAddress);
-            // A non-empty friends-feed Bio is not proof that it is current.
-            // Older API caches can return a stale Bio without the TC marker;
-            // in that case query the canonical User endpoint before concluding
-            // that this friend has no marker.
-            if (!foundBio || !listBioHasMarker) {
-                ++profileRequests;
-                bool profileRateLimited = false;
-                auto readPublicProfile = [&](const std::wstring& endpoint) -> bool {
-                    Sleep(1100); // Conservative fallback pacing to avoid exhausting the public-profile rate limit.
-                    try {
-                        const Json profile = gApi.get(endpoint);
+            std::wstring toxAddress;
+            bool markerFound = foundBio && findTcAddressInBio(bio, toxAddress);
+            bool userEndpointBio = false;
+            bool profileEndpointBio = false;
+            if (!markerFound) {
+                const std::wstring friendId = utf8ToWide(userId);
+                auto readPublicProfile = [&](const std::wstring& endpoint, const wchar_t* label, bool& endpointHadBio) -> bool {
+                    ++profileRequests;
+                    auto consumeProfile = [&](const Json& profile) -> bool {
                         bool hasBio = false;
                         const std::wstring candidateBio = extractBioText(profile, hasBio);
-                        if (hasBio) { bio = candidateBio; foundBio = !candidateBio.empty(); }
-                        if (displayName.empty()) displayName = jsonText(profile, "displayName", L"");
+                        if (displayName.empty()) displayName = extractFriendDisplayName(profile);
+                        if (!hasBio || candidateBio.empty()) return false;
+                        endpointHadBio = true;
+                        std::wstring candidateId;
+                        if (findTcAddressInBio(candidateBio, candidateId)) {
+                            bio = candidateBio;
+                            foundBio = true;
+                            toxAddress = candidateId;
+                            markerFound = true;
+                            if (wcscmp(label, L"Profile API") == 0) ++profileEndpointMarkerCount;
+                            else if (wcscmp(label, L"User API") == 0) ++userEndpointMarkerCount;
+                        } else if (!foundBio) {
+                            // Keep the latest available non-empty Bio for diagnostics,
+                            // but continue to a fallback endpoint only if this endpoint
+                            // did not actually return a Bio.
+                            bio = candidateBio;
+                            foundBio = true;
+                        }
                         return true;
+                    };
+                    Sleep(850);
+                    try {
+                        const Json profile = gApi.get(endpoint);
+                        return consumeProfile(profile);
                     } catch (const std::exception& e) {
                         lastProfileError = utf8ToWide(e.what());
                         const bool rateLimited = lastProfileError.find(L"429") != std::wstring::npos ||
                             lastProfileError.find(L"rate") != std::wstring::npos || lastProfileError.find(L"限流") != std::wstring::npos;
                         if (rateLimited) {
-                            profileRateLimited = true;
-                            Sleep(5000);
+                            Sleep(3000);
                             try {
                                 const Json profile = gApi.get(endpoint);
-                                bool hasBio = false;
-                                const std::wstring candidateBio = extractBioText(profile, hasBio);
-                                if (hasBio) { bio = candidateBio; foundBio = !candidateBio.empty(); }
-                                if (displayName.empty()) displayName = extractFriendDisplayName(profile);
                                 lastProfileError.clear();
-                                profileRateLimited = false;
-                                return true;
+                                return consumeProfile(profile);
                             } catch (const std::exception& retryError) {
                                 lastProfileError = utf8ToWide(retryError.what());
-                            } catch (...) { lastProfileError = L"重試讀取好友公開 Profile 時發生未知錯誤。"; }
+                            } catch (...) {
+                                lastProfileError = std::wstring(label) + L" 重試時發生未知錯誤";
+                            }
                         }
                         ++profileErrors;
                         return false;
                     } catch (...) {
                         ++profileErrors;
-                        lastProfileError = L"讀取好友公開 Profile 時發生未知錯誤。";
+                        lastProfileError = std::wstring(label) + L" 端點發生未知錯誤";
                         return false;
                     }
                 };
-                const std::wstring friendId = utf8ToWide(userId);
-                // /users/{id} is the canonical public User endpoint and carries
-                // the Bio field. Only use the nested profile route as a fallback.
-                readPublicProfile(L"users/" + friendId);
-                if (!foundBio && !profileRateLimited) readPublicProfile(L"users/" + friendId + L"/profile");
-                if (foundBio) lastProfileError.clear();
+
+                // A non-empty Bio from one endpoint is not proof that it is the
+                // current public Bio. Continue to the other documented source
+                // unless a syntactically valid TC marker has actually been found.
+                readPublicProfile(L"profile/" + friendId, L"Profile API", profileEndpointBio);
+                if (!markerFound)
+                    readPublicProfile(L"users/" + friendId, L"User API", userEndpointBio);
             }
-            if (foundBio) {
-                ++bioReadable;
-                std::wstring toxAddress;
-                if (findTcAddressInBio(bio, toxAddress)) {
-                    std::transform(toxAddress.begin(), toxAddress.end(), toxAddress.begin(),
-                        [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
-                }
-                if (!toxAddress.empty() && emittedIds.insert(toxAddress).second) {
+            if (profileEndpointBio) ++profileEndpointBioCount;
+            if (userEndpointBio) ++userEndpointBioCount;
+            if (foundBio) ++bioReadable;
+            else ++bioMissing;
+
+            if (!toxAddress.empty()) {
+                std::transform(toxAddress.begin(), toxAddress.end(), toxAddress.begin(),
+                    [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+                if (emittedIds.insert(toxAddress).second) {
                     if (displayName.empty()) displayName = L"VRChat Friend";
                     appendScanRecord(records, toxAddress, utf8ToWide(userId), displayName);
                     ++matched;
                 }
-            } else ++bioMissing;
+            }
             if (recordsCapacity > 0 && records.size() + 1024 >= recordsCapacity) { truncated = true; break; }
         }
         if (records.size() + 1 > recordsCapacity)
@@ -1540,8 +1548,11 @@ extern "C" int VRCClassicHost_ScanFriendsForTc(const wchar_t* accountId,
             L" 位；無法辨識 User ID 的資料列 " + std::to_wstring(friendRowsWithoutUserId) +
             L"；直接／補查取得 Bio " + std::to_wstring(bioReadable) + L" 位；仍無法讀取 Bio " +
             std::to_wstring(bioMissing) + L" 位；Profile 補查 " + std::to_wstring(profileRequests) +
-            L" 次；Profile API 失敗 " + std::to_wstring(profileErrors) + L" 次；有效 TC 標記 " +
-            std::to_wstring(matched) + L" 筆";
+            L" 次（Profile Bio=" + std::to_wstring(profileEndpointBioCount) +
+            L"／Profile 標記=" + std::to_wstring(profileEndpointMarkerCount) +
+            L"；User Bio=" + std::to_wstring(userEndpointBioCount) +
+            L"／標記=" + std::to_wstring(userEndpointMarkerCount) + L"）；API 失敗 " +
+            std::to_wstring(profileErrors) + L" 次；有效 TC 標記 " + std::to_wstring(matched) + L" 筆";
         if (truncated) summary += L"；結果已達緩衝區上限，請再次掃描剩餘好友";
         if (friendListErrors) summary += L"；好友清單端點有 " + std::to_wstring(friendListErrors) + L" 次讀取錯誤，結果可能不完整：" + lastFriendListError.substr(0, 120);
         if (!lastProfileError.empty() && profileErrors) summary += L"；最後 Profile 錯誤：" + lastProfileError.substr(0, 150);
@@ -1639,6 +1650,35 @@ bool gShowBlockAction = false;
 bool gColumnFriendAdded = false, gColumnDateJoined = false, gColumnVrcPlus = false;
 bool gColumnFavorite = false, gColumnFavoriteFolders = false, gColumnLastLogin = false, gColumnDiscord = false;
 HMENU gSettingsMenu = nullptr;
+HMENU gThemeMenu = nullptr;
+HMENU gAppIconMenu = nullptr;
+HMENU gMainMenu = nullptr;
+constexpr UINT IDM_THEME_CLASSIC = 19001;
+constexpr UINT IDM_THEME_VALENTINE = 19002;
+constexpr UINT IDM_APPICON_CURRENT = 19003;
+constexpr UINT IDM_APPICON_0556 = 19004;
+int gUiTheme = VRC_THEME_CLASSIC;
+HBRUSH gThemeWindowBrush = nullptr;
+HBRUSH gThemeSurfaceBrush = nullptr;
+HBRUSH gThemeMenuBrush = nullptr;
+std::unique_ptr<Gdiplus::Bitmap> gValentineHeaderBitmap;
+IStream* gValentineHeaderStream = nullptr;
+std::unique_ptr<Gdiplus::Bitmap> gValentineWatermarkBitmap;
+std::unique_ptr<Gdiplus::Bitmap> gValentineButtonBitmap;
+std::unique_ptr<Gdiplus::Bitmap> gValentineMenuBitmap;
+std::unique_ptr<Gdiplus::Bitmap> gValentineTransferComputerBitmap;
+std::unique_ptr<Gdiplus::Bitmap> gValentineTransferServerBitmap;
+IStream* gValentineWatermarkStream = nullptr;
+IStream* gValentineButtonStream = nullptr;
+IStream* gValentineMenuStream = nullptr;
+IStream* gValentineTransferComputerStream = nullptr;
+IStream* gValentineTransferServerStream = nullptr;
+int gValentineHotCaptionButton = 0;
+int gValentineHotMenuItem = -1;
+constexpr int kValentineCaptionHeight = 30;
+constexpr int kValentineMenuHeight = 20;
+constexpr int kValentineChromeHeight = kValentineCaptionHeight + kValentineMenuHeight;
+constexpr UINT_PTR kValentineButtonSubclassId = 0x56424331;
 HWND gSettingsWindow = nullptr;
 bool gTrayIconAdded = false;
 bool gMinimizeToTray = false;
@@ -1736,24 +1776,35 @@ std::wstring settingsIniPath() {
     return dir + L"\\settings.ini";
 }
 
+std::wstring appearanceSettingsIniPath() {
+    wchar_t localAppData[MAX_PATH]{};
+    if (SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localAppData) != S_OK || !localAppData[0])
+        return settingsIniPath();
+    const std::wstring dir = std::wstring(localAppData) + L"\\VRCClassic";
+    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+        return settingsIniPath();
+    return dir + L"\\settings.ini";
+}
+
 std::wstring tcSettingsIniPath() {
-    wchar_t appData[MAX_PATH]{};
-    DWORD n = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
-    std::wstring root = (n > 0 && n < MAX_PATH) ? appData : L".";
-    root += L"\\VRCClassic";
-    const std::wstring tcRoot = root + L"\\TC";
-    CreateDirectoryW(root.c_str(), nullptr);
-    CreateDirectoryW(tcRoot.c_str(), nullptr);
     std::wstring userId = utf8ToWide(gCurrentUser.str("id"));
     if (userId.empty()) userId = L"default";
-    for (wchar_t& c : userId) {
-        if (c < 32 || c == L'<' || c == L'>' || c == L':' || c == L'"' || c == L'/' || c == L'\\' || c == L'|' || c == L'?' || c == L'*') c = L'_';
+    std::wstring accountDir;
+    if (!VrcClassicGetWritableTcAccountDirectory(userId, accountDir, nullptr)) return L"";
+
+    // One-time best-effort settings migration; TC module migrates the rest.
+    const std::wstring destination = accountDir + L"\\tc-settings.ini";
+    if (GetFileAttributesW(destination.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        wchar_t roaming[MAX_PATH]{};
+        if (SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, roaming) == S_OK && roaming[0]) {
+            const std::wstring component = VrcClassicSafeStorageComponent(userId);
+            const std::wstring legacy = std::wstring(roaming) + L"\\VRCClassic\\TC\\" + component + L"\\tc-settings.ini";
+            CopyFileW(legacy.c_str(), destination.c_str(), TRUE);
+        }
     }
-    if (userId == L"." || userId == L"..") userId = L"default";
-    const std::wstring accountDir = tcRoot + L"\\" + userId;
-    CreateDirectoryW(accountDir.c_str(), nullptr);
-    return accountDir + L"\\tc-settings.ini";
+    return destination;
 }
+
 void loadWindowSettings() {
     const std::wstring ini = settingsIniPath();
     gMinimizeToTray = GetPrivateProfileIntW(L"Window", L"MinimizeToTray", 0, ini.c_str()) != 0;
@@ -2613,7 +2664,7 @@ std::wstring uiText(const std::wstring& source) {
         {L"圖片預覽", {L"画像プレビュー", L"이미지 미리보기", L"Image preview"}},
         {L"前往官方上傳頁面", {L"公式アップロードページへ", L"공식 업로드 페이지로 이동", L"Go to official upload page"}},
         {L"前往 VRChat 官方上傳頁面", {L"VRChat 公式アップロードページを開く", L"VRChat 공식 업로드 페이지 열기", L"Open VRChat official upload page"}},
-        {L"VRC Classic 0.5.46\n原生 Win32 VRChat Companion\n\n", {L"VRC Classic 0.5.46\nネイティブ Win32 VRChat コンパニオン\n\n", L"VRC Classic 0.5.46\n네이티브 Win32 VRChat 컴패니언\n\n", L"VRC Classic 0.5.46\nNative Win32 VRChat companion\n\n"}},
+        {L"VRC Classic 0.5.58\n原生 Win32 VRChat Companion\n\n", {L"VRC Classic 0.5.58\nネイティブ Win32 VRChat コンパニオン\n\n", L"VRC Classic 0.5.58\n네이티브 Win32 VRChat 컴패니언\n\n", L"VRC Classic 0.5.58\nNative Win32 VRChat companion\n\n"}},
         {L"刪除資訊與動態歷史", {L"アクティビティ履歴を削除", L"활동 기록 삭제", L"Delete activity history"}},
         {L"永久刪除確認", {L"完全削除の確認", L"영구 삭제 확인", L"Confirm permanent deletion"}},
         {L"這會刪除本機保存的「資訊與動態」事件歷史。此操作不會刪除 VRChat 伺服器資料，也不會清除好友、世界、通知等 JSON／資料快取。\n\n要繼續嗎？", {L"ローカルに保存されたアクティビティ履歴を削除します。VRChat サーバー上のデータや、フレンド・ワールド・通知などの JSON／データキャッシュは削除されません。\n\n続行しますか？", L"로컬에 저장된 활동 기록을 삭제해요. VRChat 서버 데이터나 친구·월드·알림 등의 JSON/데이터 캐시는 삭제되지 않아요.\n\n계속할까요?", L"This deletes the locally stored Activity history. It does not delete VRChat server data or JSON/data caches for friends, worlds, or notifications.\n\nContinue?"}},
@@ -3487,7 +3538,7 @@ std::wstring columnValue(const Json& item, ViewKind view, int key) {
         if (details && details->has("id")) return uiText(details->str("id").empty() ? L"未綁定" : L"已綁定");
         return uiText(L"資料未提供");
     }
-    case COL_STATUS_INDICATOR: return L"●";
+    case COL_STATUS_INDICATOR: return L"";
     case COL_INTIMACY: {
         const Json* value = item.get("localIntimacy");
         const double score = value ? (std::get_if<double>(&value->value) ? *std::get_if<double>(&value->value) : 0.0) : 0.0;
@@ -3553,7 +3604,9 @@ void setupColumnsForView(ViewKind view) {
             {COL_DESCRIPTION,L"狀態訊息",180},{COL_LOCATION,L"目前位置",230},{COL_PLATFORM,L"平台",90}};
         appendOptionalColumns(cols, true); cols.push_back({COL_ID,L"使用者 ID",300});
     } else if (view == ViewKind::FriendLocations) {
-        cols = {{COL_STATUS_INDICATOR,L"狀態燈",50},{COL_NAME,L"好友",170},{COL_PRESENCE,L"狀態",90},{COL_LOCATION,L"所在房間",230},
+        // Status LED is painted inside the friend-name cell, immediately before
+        // the name. Do not reserve a separate indicator column.
+        cols = {{COL_NAME,L"好友",200},{COL_PRESENCE,L"狀態",90},{COL_LOCATION,L"所在房間",230},
             {COL_DATE,L"在此房間時間",110},{COL_PLATFORM,L"平台",90},{COL_INTIMACY,L"親密值（本機）",115},{COL_ID,L"使用者 ID",260}};
     } else if (view == ViewKind::FavoriteFriends) {
         cols = {{COL_NAME,L"收藏好友",190},{COL_PRESENCE,L"在線狀態",95}};
@@ -3599,8 +3652,13 @@ void setupColumnsForView(ViewKind view) {
         ensureCompactListImageList();
         if (gCompactListImageList) ListView_SetImageList(gList, gCompactListImageList, LVSIL_SMALL);
     }
-    ListView_SetBkColor(gList, GetSysColor(COLOR_WINDOW));
-    ListView_SetTextBkColor(gList, GetSysColor(COLOR_WINDOW));
+    const VrcThemePalette listPalette = VrcClassicGetThemePalette(gUiTheme);
+    const COLORREF nativeListBack = gUiTheme == VRC_THEME_VALENTINE
+        ? listPalette.surface : GetSysColor(COLOR_WINDOW);
+    ListView_SetBkColor(gList, nativeListBack);
+    ListView_SetTextBkColor(gList, nativeListBack);
+    ListView_SetTextColor(gList, gUiTheme == VRC_THEME_VALENTINE
+        ? listPalette.text : GetSysColor(COLOR_WINDOWTEXT));
     while (ListView_DeleteColumn(gList, 0)) {}
     LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT;
     for (int i = 0; i < static_cast<int>(gColumnDefs.size()); ++i) {
@@ -4203,7 +4261,7 @@ int ensureFriendLocationImageIndex(const std::string& location) {
         HBITMAP bitmap = CreateCompatibleBitmap(screen, 44, 28);
         HGDIOBJ old = bitmap && memory ? SelectObject(memory, bitmap) : nullptr;
         RECT rect{0, 0, 44, 28};
-        HBRUSH brush = CreateSolidBrush(RGB(224, 228, 232));
+        HBRUSH brush = CreateSolidBrush(VrcClassicGetThemePalette(gUiTheme).surfaceAlt);
         if (memory) FillRect(memory, &rect, brush);
         if (brush) DeleteObject(brush);
         if (old) SelectObject(memory, old);
@@ -4220,7 +4278,7 @@ int ensureFriendLocationImageIndex(const std::string& location) {
     HBITMAP bitmap = CreateCompatibleBitmap(screen, 44, 28);
     HGDIOBJ old = bitmap && memory ? SelectObject(memory, bitmap) : nullptr;
     RECT rect{0, 0, 44, 28};
-    HBRUSH brush = CreateSolidBrush(RGB(224, 228, 232));
+    HBRUSH brush = CreateSolidBrush(VrcClassicGetThemePalette(gUiTheme).surfaceAlt);
     if (memory) FillRect(memory, &rect, brush);
     if (brush) DeleteObject(brush);
     if (old) SelectObject(memory, old);
@@ -4312,8 +4370,9 @@ void renderFriendLocations(const Json& data, const std::wstring& search = L"") {
         room.imageIndex = gShowRoomImages ? ensureFriendLocationImageIndex(room.location) : -1;
     }
     setupColumnsForView(ViewKind::FriendLocations);
-    ListView_SetBkColor(gList, GetSysColor(COLOR_WINDOW));
-    ListView_SetTextBkColor(gList, GetSysColor(COLOR_WINDOW));
+    ListView_SetBkColor(gList, VrcClassicGetThemePalette(gUiTheme).surface);
+    ListView_SetTextBkColor(gList, VrcClassicGetThemePalette(gUiTheme).surface);
+    ListView_SetTextColor(gList, VrcClassicGetThemePalette(gUiTheme).text);
     clearRows();
     gFriendLocationHeaders.clear();
     // Do not attach the room image list to LVSIL_GROUPHEADER. Common Controls 6
@@ -5556,7 +5615,8 @@ void playNotificationSound(int category) {
 void addTrayNotificationIcon(HWND hwnd) {
     NOTIFYICONDATAW nid{}; nid.cbSize = sizeof(nid); nid.hWnd = hwnd; nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; nid.uCallbackMessage = WM_APP_TRAY_CALLBACK;
-    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    nid.hIcon = gAppIconSmall ? gAppIconSmall : LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_VALENTINE));
+    if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy_s(nid.szTip, L"VRC Classic");
     gTrayIconAdded = Shell_NotifyIconW(NIM_ADD, &nid) == TRUE;
     if (gTrayIconAdded) { nid.uVersion = NOTIFYICON_VERSION_4; Shell_NotifyIconW(NIM_SETVERSION, &nid); }
@@ -5786,6 +5846,12 @@ void addInboxAction(NotificationDetailWindowPayload& payload, int action, const 
     const std::string& responseType = std::string(), const std::string& responseData = std::string()) {
     payload.actions.push_back({action, responseType, responseData, label});
 }
+void applySecondaryWindowTheme(HWND hwnd, bool enable);
+void applyOneControlTheme(HWND child, bool enable);
+void applyPopupMenuTheme(HMENU menu);
+void installThemeCbtHook();
+void uninstallThemeCbtHook();
+
 LRESULT CALLBACK NotificationDetailWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_NCCREATE: {
@@ -5892,6 +5958,7 @@ void openNotificationDetailWindow(const std::wstring& title, const std::wstring&
     HWND window = CreateWindowExW(WS_EX_APPWINDOW, className, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 760, 560, gMain, nullptr, GetModuleHandleW(nullptr), payload);
     if (!window) { delete payload; MessageBoxW(gMain, content.c_str(), title.c_str(), MB_OK | MB_ICONINFORMATION); return; }
+    if (gUiTheme == VRC_THEME_VALENTINE) applySecondaryWindowTheme(window, true);
     ShowWindow(window, SW_SHOW); UpdateWindow(window);
 }
 void openInboxDetailWindow(const std::wstring& title, const std::wstring& content, const Json& item) {
@@ -5942,6 +6009,7 @@ void openInboxDetailWindow(const std::wstring& title, const std::wstring& conten
     HWND window = CreateWindowExW(WS_EX_APPWINDOW, className, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 340, 350, gMain, nullptr, GetModuleHandleW(nullptr), payload);
     if (!window) { delete payload; MessageBoxW(gMain, content.c_str(), title.c_str(), MB_OK | MB_ICONINFORMATION); return; }
+    if (gUiTheme == VRC_THEME_VALENTINE) applySecondaryWindowTheme(window, true);
     ShowWindow(window, SW_SHOW); UpdateWindow(window);
 }
 
@@ -6422,10 +6490,10 @@ void ensureResourceImageList() {
     if (placeholder && memory) {
         HGDIOBJ old = SelectObject(memory, placeholder);
         RECT area{0, 0, 48, 36};
-        HBRUSH background = CreateSolidBrush(RGB(242, 244, 246));
+        HBRUSH background = CreateSolidBrush(VrcClassicGetThemePalette(gUiTheme).surfaceAlt);
         FillRect(memory, &area, background);
         DeleteObject(background);
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(205, 210, 216));
+        HPEN pen = CreatePen(PS_SOLID, 1, VrcClassicGetThemePalette(gUiTheme).border);
         HGDIOBJ oldPen = SelectObject(memory, pen);
         HGDIOBJ oldBrush = SelectObject(memory, GetStockObject(NULL_BRUSH));
         Rectangle(memory, 1, 1, 47, 35);
@@ -6444,6 +6512,61 @@ void ensureResourceImageList() {
     if (gResourceImagePlaceholder < 0) {
         ImageList_Destroy(gResourceImageList);
         gResourceImageList = nullptr;
+    }
+}
+
+HBITMAP createThemePlaceholderBitmap(int width, int height, const VrcThemePalette& palette) {
+    if (width <= 0 || height <= 0) return nullptr;
+    HWND owner = gMain;
+    HDC reference = GetDC(owner);
+    if (!reference) { owner = nullptr; reference = GetDC(nullptr); }
+    if (!reference) return nullptr;
+    HBITMAP bitmap = CreateCompatibleBitmap(reference, width, height);
+    HDC memory = bitmap ? CreateCompatibleDC(reference) : nullptr;
+    if (memory && bitmap) {
+        HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
+        RECT area{0, 0, width, height};
+        HBRUSH background = CreateSolidBrush(palette.surfaceAlt);
+        FillRect(memory, &area, background);
+        DeleteObject(background);
+        HPEN pen = CreatePen(PS_SOLID, 1, palette.border);
+        HGDIOBJ oldPen = SelectObject(memory, pen);
+        HGDIOBJ oldBrush = SelectObject(memory, GetStockObject(HOLLOW_BRUSH));
+        Rectangle(memory, 0, 0, width, height);
+        SelectObject(memory, oldBrush);
+        SelectObject(memory, oldPen);
+        DeleteObject(pen);
+        SelectObject(memory, oldBitmap);
+        DeleteDC(memory);
+    } else {
+        if (memory) DeleteDC(memory);
+        if (bitmap) { DeleteObject(bitmap); bitmap = nullptr; }
+    }
+    ReleaseDC(owner, reference);
+    return bitmap;
+}
+
+void refreshThemePlaceholderImages() {
+    const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+    if (gResourceImageList && gResourceImagePlaceholder >= 0) {
+        HBITMAP bitmap = createThemePlaceholderBitmap(48, 36, palette);
+        if (bitmap) {
+            ImageList_Replace(gResourceImageList, gResourceImagePlaceholder, bitmap, nullptr);
+            DeleteObject(bitmap);
+        }
+    }
+    if (gFriendLocationGroupImages) {
+        HBITMAP bitmap = createThemePlaceholderBitmap(44, 28, palette);
+        if (bitmap) {
+            // Index zero is the generic placeholder; other indices are replaced only
+            // while their room thumbnail has not finished downloading.
+            ImageList_Replace(gFriendLocationGroupImages, 0, bitmap, nullptr);
+            for (const auto& item : gFriendLocationImageIndices) {
+                if (gFriendLocationImageLoaded.count(item.first)) continue;
+                ImageList_Replace(gFriendLocationGroupImages, item.second, bitmap, nullptr);
+            }
+            DeleteObject(bitmap);
+        }
     }
 }
 
@@ -6673,7 +6796,9 @@ void drawProfileImage(Gdiplus::Graphics& graphics, const RECT& rectangle, Gdiplu
     const Gdiplus::RectF area(static_cast<Gdiplus::REAL>(rectangle.left), static_cast<Gdiplus::REAL>(rectangle.top),
         static_cast<Gdiplus::REAL>(std::max(1L, rectangle.right - rectangle.left)),
         static_cast<Gdiplus::REAL>(std::max(1L, rectangle.bottom - rectangle.top)));
-    Gdiplus::SolidBrush background(Gdiplus::Color(255, 224, 228, 232));
+    const VrcThemePalette imagePalette = VrcClassicGetThemePalette(gUiTheme);
+    Gdiplus::SolidBrush background(Gdiplus::Color(255, GetRValue(imagePalette.surface),
+        GetGValue(imagePalette.surface), GetBValue(imagePalette.surface)));
     graphics.FillRectangle(&background, area);
     if (bitmap && bitmap->GetWidth() && bitmap->GetHeight()) {
         const Gdiplus::REAL sw = static_cast<Gdiplus::REAL>(bitmap->GetWidth());
@@ -6704,12 +6829,14 @@ void drawProfileImage(Gdiplus::Graphics& graphics, const RECT& rectangle, Gdiplu
     } else if (drawPersonPlaceholder) {
         const Gdiplus::REAL cx = area.X + area.Width / 2.0f;
         const Gdiplus::REAL head = std::min(area.Width, area.Height) * 0.24f;
-        Gdiplus::SolidBrush silhouette(Gdiplus::Color(255, 145, 153, 162));
+        Gdiplus::SolidBrush silhouette(Gdiplus::Color(255, GetRValue(imagePalette.mutedText),
+            GetGValue(imagePalette.mutedText), GetBValue(imagePalette.mutedText)));
         graphics.FillEllipse(&silhouette, cx - head / 2.0f, area.Y + area.Height * 0.18f, head, head);
         graphics.FillEllipse(&silhouette, area.X + area.Width * 0.22f, area.Y + area.Height * 0.52f,
             area.Width * 0.56f, area.Height * 0.42f);
     }
-    Gdiplus::Pen border(Gdiplus::Color(255, 116, 124, 132), 1.0f);
+    Gdiplus::Pen border(Gdiplus::Color(255, GetRValue(imagePalette.border),
+        GetGValue(imagePalette.border), GetBValue(imagePalette.border)), 1.0f);
     graphics.DrawRectangle(&border, area);
 }
 
@@ -6724,13 +6851,14 @@ LRESULT CALLBACK OverviewBannerSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps);
         RECT client{}; GetClientRect(hwnd, &client);
-        FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
+        HBRUSH bannerBg = CreateSolidBrush(VrcClassicGetThemePalette(gUiTheme).surface);
+        FillRect(dc, &client, bannerBg); DeleteObject(bannerBg);
         Gdiplus::Graphics graphics(dc);
         graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
         drawProfileImage(graphics, client, gOverviewBannerBitmap.get(), false, false);
         if (!gOverviewBannerBitmap) {
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+            SetTextColor(dc, VrcClassicGetThemePalette(gUiTheme).mutedText);
             const wchar_t* text = gOverviewBannerError.empty() ? L"個人背景圖片" : L"背景圖片無法載入";
             DrawTextW(dc, text, -1, &client, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
@@ -6758,17 +6886,18 @@ void requestOverviewBannerImage(const std::string& url) {
 
 void drawClassicObjectIcon(HDC hdc, const RECT& rectangle) {
     RECT r = rectangle;
-    FillRect(hdc, &r, GetSysColorBrush(COLOR_BTNFACE));
-    DrawEdge(hdc, &r, EDGE_RAISED, BF_RECT);
+    const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+    HBRUSH face = CreateSolidBrush(palette.surfaceAlt);
+    FillRect(hdc, &r, face); DeleteObject(face);
     const int x = r.left, y = r.top;
     POINT top[] = {{x+10,y+3},{x+16,y+7},{x+10,y+11},{x+4,y+7}};
     POINT left[] = {{x+4,y+7},{x+10,y+11},{x+10,y+18},{x+4,y+14}};
     POINT right[] = {{x+10,y+11},{x+16,y+7},{x+16,y+14},{x+10,y+18}};
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB(48, 56, 68));
+    HPEN pen = CreatePen(PS_SOLID, 1, palette.border);
     HGDIOBJ oldPen = SelectObject(hdc, pen);
-    HBRUSH topBrush = CreateSolidBrush(RGB(210, 222, 238));
-    HBRUSH leftBrush = CreateSolidBrush(RGB(105, 145, 190));
-    HBRUSH rightBrush = CreateSolidBrush(RGB(65, 105, 158));
+    HBRUSH topBrush = CreateSolidBrush(palette.surface);
+    HBRUSH leftBrush = CreateSolidBrush(palette.header);
+    HBRUSH rightBrush = CreateSolidBrush(palette.headerText);
     HGDIOBJ oldBrush = SelectObject(hdc, topBrush);
     Polygon(hdc, top, 4);
     SelectObject(hdc, leftBrush); Polygon(hdc, left, 4);
@@ -6964,9 +7093,10 @@ void drawFomaNoServiceIcon(HDC hdc, const RECT& rectangle) {
     RECT r = rectangle;
     const int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return;
-    HBRUSH bg = CreateSolidBrush(RGB(247, 247, 247));
+    const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+    HBRUSH bg = CreateSolidBrush(palette.surface);
     FillRect(hdc, &r, bg); DeleteObject(bg);
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB(75, 82, 90));
+    HPEN pen = CreatePen(PS_SOLID, 1, palette.mutedText);
     HGDIOBJ oldPen = SelectObject(hdc, pen);
     HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
     const int x = r.left, y = r.top;
@@ -6983,7 +7113,9 @@ LRESULT CALLBACK NetworkSignalSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps);
         RECT client{}; GetClientRect(hwnd, &client);
-        FillRect(dc, &client, GetSysColorBrush(COLOR_BTNFACE));
+        const VrcThemePalette signalPalette = VrcClassicGetThemePalette(gUiTheme);
+        HBRUSH signalBg = CreateSolidBrush(signalPalette.window);
+        FillRect(dc, &client, signalBg); DeleteObject(signalBg);
         const int x = 2, baseY = client.bottom - 3;
         const DWORD lastSuccess = gApiNetworkLastSuccessTick.load();
         const bool responseIsFresh = lastSuccess != 0 &&
@@ -6998,7 +7130,11 @@ LRESULT CALLBACK NetworkSignalSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 RECT bar{x + i * 4, baseY - (i + 1) * 3, x + i * 4 + 3, baseY};
                 HBRUSH brush = CreateSolidBrush(i < bars ? colors[i] : RGB(210, 213, 216));
                 FillRect(dc, &bar, brush); DeleteObject(brush);
-                FrameRect(dc, &bar, GetSysColorBrush(COLOR_3DSHADOW));
+                HPEN edgePen = CreatePen(PS_SOLID, 1, signalPalette.border);
+                HGDIOBJ oldEdge = SelectObject(dc, edgePen);
+                HGDIOBJ oldFill = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                Rectangle(dc, bar.left, bar.top, bar.right, bar.bottom);
+                SelectObject(dc, oldFill); SelectObject(dc, oldEdge); DeleteObject(edgePen);
             }
             HPEN pen = CreatePen(PS_SOLID, 1, RGB(70, 85, 75));
             HGDIOBJ old = SelectObject(dc, pen); MoveToEx(dc, x, baseY, nullptr); LineTo(dc, x + 16, baseY);
@@ -7068,7 +7204,8 @@ void paintFriendRoomCollapseButtons(HWND list) {
     HFONT font = reinterpret_cast<HFONT>(SendMessageW(list, WM_GETFONT, 0, 0));
     HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+    const VrcThemePalette headerPalette = VrcClassicGetThemePalette(gUiTheme);
+    SetTextColor(dc, gUiTheme == VRC_THEME_VALENTINE ? headerPalette.headerText : headerPalette.text);
     for (const auto& header : gFriendLocationHeaders) {
         RECT groupRect{};
         if (!ListView_GetGroupRect(list, header.groupId, LVGGR_HEADER, &groupRect)) continue;
@@ -7077,9 +7214,14 @@ void paintFriendRoomCollapseButtons(HWND list) {
         // Common Controls 6 occasionally leaves a black text/image band in
         // group headers until hover causes another paint. Repaint the complete
         // header from stable GDI primitives after the control's own WM_PAINT.
-        FillRect(dc, &groupRect, GetSysColorBrush(COLOR_BTNFACE));
-        RECT bottomEdge = groupRect;
-        DrawEdge(dc, &bottomEdge, BDR_SUNKENOUTER, BF_BOTTOM);
+        const VrcThemePalette roomPalette = VrcClassicGetThemePalette(gUiTheme);
+        HBRUSH groupBrush = CreateSolidBrush(roomPalette.surfaceAlt);
+        FillRect(dc, &groupRect, groupBrush); DeleteObject(groupBrush);
+        HPEN groupPen = CreatePen(PS_SOLID, 1, roomPalette.border);
+        HGDIOBJ oldGroupPen = SelectObject(dc, groupPen);
+        MoveToEx(dc, groupRect.left, groupRect.bottom - 1, nullptr);
+        LineTo(dc, groupRect.right, groupRect.bottom - 1);
+        SelectObject(dc, oldGroupPen); DeleteObject(groupPen);
 
         const RECT button = friendRoomCollapseButtonRect(list, header);
         int textLeft = groupRect.left + 8;
@@ -7091,8 +7233,13 @@ void paintFriendRoomCollapseButtons(HWND list) {
                     44, 28, CLR_NONE, CLR_NONE, ILD_NORMAL);
             } else {
                 RECT placeholder{textLeft, imageTop, textLeft + 44, imageTop + 28};
-                FillRect(dc, &placeholder, GetSysColorBrush(COLOR_3DFACE));
-                FrameRect(dc, &placeholder, GetSysColorBrush(COLOR_3DSHADOW));
+                HBRUSH phBrush = CreateSolidBrush(VrcClassicGetThemePalette(gUiTheme).surface);
+                FillRect(dc, &placeholder, phBrush); DeleteObject(phBrush);
+                HPEN phPen = CreatePen(PS_SOLID, 1, VrcClassicGetThemePalette(gUiTheme).border);
+                HGDIOBJ oldPhPen = SelectObject(dc, phPen);
+                HGDIOBJ oldPhBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                Rectangle(dc, placeholder.left, placeholder.top, placeholder.right, placeholder.bottom);
+                SelectObject(dc, oldPhBrush); SelectObject(dc, oldPhPen); DeleteObject(phPen);
             }
             textLeft += 52;
         }
@@ -7102,8 +7249,18 @@ void paintFriendRoomCollapseButtons(HWND list) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         if (button.right > button.left) {
-            RECT buttonPaint = button;
-            DrawFrameControl(dc, &buttonPaint, DFC_BUTTON, DFCS_BUTTONPUSH);
+            const VrcThemePalette roomPalette = VrcClassicGetThemePalette(gUiTheme);
+            const COLORREF roomButtonFace = gUiTheme == VRC_THEME_VALENTINE
+                ? roomPalette.surface : GetSysColor(COLOR_BTNFACE);
+            const COLORREF roomButtonBorder = gUiTheme == VRC_THEME_VALENTINE
+                ? roomPalette.border : GetSysColor(COLOR_3DSHADOW);
+            HBRUSH roomButtonBrush = CreateSolidBrush(roomButtonFace);
+            FillRect(dc, &button, roomButtonBrush); DeleteObject(roomButtonBrush);
+            HPEN roomButtonPen = CreatePen(PS_SOLID, 1, roomButtonBorder);
+            HGDIOBJ oldRoomButtonPen = SelectObject(dc, roomButtonPen);
+            HGDIOBJ oldRoomButtonBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+            RoundRect(dc, button.left, button.top, button.right, button.bottom, 7, 7);
+            SelectObject(dc, oldRoomButtonBrush); SelectObject(dc, oldRoomButtonPen); DeleteObject(roomButtonPen);
             const std::wstring label = uiText(header.collapsed ? L"▶ 展開" : L"▼ 折疊");
             RECT buttonText = button;
             DrawTextW(dc, label.c_str(), -1, &buttonText,
@@ -7120,7 +7277,11 @@ LRESULT CALLBACK FriendLocationListSubclassProc(HWND hwnd, UINT msg, WPARAM wp, 
     if (gView == ViewKind::FriendLocations) {
         if (msg == WM_ERASEBKGND) {
             RECT client{}; GetClientRect(hwnd, &client);
-            FillRect(reinterpret_cast<HDC>(wp), &client, GetSysColorBrush(COLOR_WINDOW));
+            const COLORREF background = gUiTheme == VRC_THEME_VALENTINE
+                ? VrcClassicGetThemePalette(VRC_THEME_VALENTINE).surface
+                : GetSysColor(COLOR_WINDOW);
+            HBRUSH listBg = CreateSolidBrush(background);
+            if (listBg) { FillRect(reinterpret_cast<HDC>(wp), &client, listBg); DeleteObject(listBg); }
             return 1;
         }
         if (msg == WM_PAINT) {
@@ -7174,6 +7335,7 @@ LRESULT CALLBACK FriendLocationListSubclassProc(HWND hwnd, UINT msg, WPARAM wp, 
                         }
                         AppendMenuW(menu, MF_STRING, IDM_ROOM_LAUNCH, uiText(L"在 VRChat 中開啟此房間").c_str());
                         POINT screen = point; ClientToScreen(hwnd, &screen);
+                        applyPopupMenuTheme(menu);
                         TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, screen.x, screen.y, 0, gMain, nullptr);
                         DestroyMenu(menu);
                     }
@@ -7310,6 +7472,7 @@ void showProfileImageContextMenu(HWND hwnd, const std::shared_ptr<ProfileWindowS
     HMENU menu = CreatePopupMenu(); if (!menu) return;
     AppendMenuW(menu, MF_STRING, 1, uiText(L"複製圖片 URL").c_str());
     AppendMenuW(menu, MF_STRING, 2, uiText(L"另存圖片…").c_str());
+    applyPopupMenuTheme(menu);
     const UINT command = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
         screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
@@ -7504,24 +7667,44 @@ void drawProfileLoadingAnimation(HDC hdc, const RECT& client, unsigned frame) {
     const int centerX = client.right / 2;
     const int centerY = kProfileContentTop + (client.bottom - kProfileContentTop - 44) / 2;
     const int iconY = centerY - 22;
-    if (gComputerIcon) DrawIconEx(hdc, centerX - 76, iconY, gComputerIcon, 32, 32, 0, nullptr, DI_NORMAL);
+    if (gComputerIcon && gUiTheme != VRC_THEME_VALENTINE) DrawIconEx(hdc, centerX - 76, iconY, gComputerIcon, 32, 32, 0, nullptr, DI_NORMAL);
     else {
         RECT pc{centerX - 76, iconY, centerX - 44, iconY + 25};
-        DrawEdge(hdc, &pc, EDGE_RAISED, BF_RECT);
+        const VrcThemePalette iconPalette = VrcClassicGetThemePalette(gUiTheme);
+        HPEN edge = CreatePen(PS_SOLID, 1, iconPalette.border);
+        HGDIOBJ oldPen = SelectObject(hdc, edge);
+        HBRUSH shell = CreateSolidBrush(iconPalette.surfaceAlt);
+        HGDIOBJ oldBrush = SelectObject(hdc, shell);
+        Rectangle(hdc, pc.left, pc.top, pc.right, pc.bottom);
+        SelectObject(hdc, oldBrush); DeleteObject(shell);
         RECT screen{pc.left + 4, pc.top + 4, pc.right - 4, pc.bottom - 7};
-        FillRect(hdc, &screen, GetSysColorBrush(COLOR_WINDOW));
+        HBRUSH screenBrush = CreateSolidBrush(iconPalette.surface);
+        FillRect(hdc, &screen, screenBrush); DeleteObject(screenBrush);
+        SelectObject(hdc, oldPen); DeleteObject(edge);
     }
-    if (gServerIcon) DrawIconEx(hdc, centerX + 44, iconY, gServerIcon, 32, 32, 0, nullptr, DI_NORMAL);
+    if (gServerIcon && gUiTheme != VRC_THEME_VALENTINE) DrawIconEx(hdc, centerX + 44, iconY, gServerIcon, 32, 32, 0, nullptr, DI_NORMAL);
     else {
         RECT server{centerX + 44, iconY, centerX + 76, iconY + 32};
-        DrawEdge(hdc, &server, EDGE_RAISED, BF_RECT);
+        const VrcThemePalette iconPalette = VrcClassicGetThemePalette(gUiTheme);
+        HPEN edge = CreatePen(PS_SOLID, 1, iconPalette.border);
+        HGDIOBJ oldPen = SelectObject(hdc, edge);
+        HBRUSH shell = CreateSolidBrush(iconPalette.surfaceAlt);
+        HGDIOBJ oldBrush = SelectObject(hdc, shell);
+        Rectangle(hdc, server.left, server.top, server.right, server.bottom);
+        for (int row = 0; row < 3; ++row) {
+            const int y = server.top + 5 + row * 8;
+            MoveToEx(hdc, server.left + 5, y, nullptr); LineTo(hdc, server.right - 5, y);
+        }
+        SelectObject(hdc, oldBrush); SelectObject(hdc, oldPen);
+        DeleteObject(shell); DeleteObject(edge);
     }
     const int packetX = centerX - 27 + static_cast<int>(frame % 7) * 9;
     RECT packet{packetX, centerY - 5, packetX + 6, centerY + 1};
-    HBRUSH packetBrush = CreateSolidBrush(RGB(48, 137, 190));
+    const VrcThemePalette loadingPalette = VrcClassicGetThemePalette(gUiTheme);
+    HBRUSH packetBrush = CreateSolidBrush(gUiTheme == VRC_THEME_VALENTINE ? loadingPalette.header : RGB(48, 137, 190));
     FillRect(hdc, &packet, packetBrush); DeleteObject(packetBrush);
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+    SetTextColor(hdc, loadingPalette.text);
     const wchar_t* label = L"正在取得共同好友…";
     RECT text{centerX - 100, centerY + 24, centerX + 100, centerY + 48};
     DrawTextW(hdc, label, -1, &text, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
@@ -7729,6 +7912,7 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT client{}; GetClientRect(hwnd, &client);
         if (holder && *holder) {
             ProfileWindowState& state = **holder;
+            const VrcThemePalette profilePalette = VrcClassicGetThemePalette(gUiTheme);
             // GDI+ and GDI both draw through BeginPaint's update-region clip.
             // A scroll repaint therefore cannot invalidate the banner or tabs.
             {
@@ -7744,7 +7928,8 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     static_cast<INT>(std::max<LONG>(0, ps.rcPaint.right - ps.rcPaint.left)),
                     static_cast<INT>(std::max<LONG>(0, ps.rcPaint.bottom - ps.rcPaint.top)));
                 graphics.SetClip(dirtyRect, Gdiplus::CombineModeIntersect);
-                Gdiplus::SolidBrush pageBrush(Gdiplus::Color(255, 250, 250, 250));
+                Gdiplus::SolidBrush pageBrush(Gdiplus::Color(255, GetRValue(profilePalette.window),
+                    GetGValue(profilePalette.window), GetBValue(profilePalette.window)));
                 graphics.FillRectangle(&pageBrush, 0, 0, client.right, client.bottom);
                 drawProfileImage(graphics, state.bannerRect, state.banner.get(), false, false, true);
             }
@@ -7756,7 +7941,8 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (state.activeTab == 0) {
                 RECT separator{0, kProfileContentTop - 7, client.right, kProfileContentTop - 6};
-                FillRect(hdc, &separator, GetSysColorBrush(COLOR_3DLIGHT));
+                HBRUSH separatorBrush = CreateSolidBrush(profilePalette.border);
+                FillRect(hdc, &separator, separatorBrush); DeleteObject(separatorBrush);
                 if (state.layoutDirty) {
                     rebuildProfileFieldHeights(hdc, state, std::max(120, static_cast<int>(client.right)));
                     updateProfileScrollBar(hwnd, state, client.bottom);
@@ -7787,10 +7973,10 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     RECT row{0, y, client.right, y + rowHeight};
                     if (row.bottom >= kProfileContentTop && row.top <= client.bottom) {
                         if (field.section) {
-                            HBRUSH sectionBrush = CreateSolidBrush(RGB(236, 238, 240));
+                            HBRUSH sectionBrush = CreateSolidBrush(profilePalette.surfaceAlt);
                             FillRect(hdc, &row, sectionBrush); DeleteObject(sectionBrush);
                             HGDIOBJ old = sectionFont ? SelectObject(hdc, sectionFont) : nullptr;
-                            SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
+                            SetTextColor(hdc, profilePalette.headerText);
                             RECT textRect{12, y + 5, client.right - 10, y + rowHeight - 2};
                             DrawTextW(hdc, fieldLabel.c_str(), static_cast<int>(fieldLabel.size()), &textRect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
                             if (old) SelectObject(hdc, old);
@@ -7798,7 +7984,7 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             if (holder && !state.worldThumbnail && !state.worldImagePending && !state.worldImageFailed)
                                 beginProfileImageDownload(*holder, ProfileImageKind::WorldThumbnail, field.imageUrl);
                             HGDIOBJ old = labelFont ? SelectObject(hdc, labelFont) : nullptr;
-                            SetTextColor(hdc, GetSysColor(COLOR_GRAYTEXT));
+                            SetTextColor(hdc, profilePalette.mutedText);
                             RECT labelRect{12, y + 3, client.right - 12, y + 17};
                             DrawTextW(hdc, fieldLabel.c_str(), static_cast<int>(fieldLabel.size()), &labelRect, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                             if (old) SelectObject(hdc, old);
@@ -7809,20 +7995,20 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             }
                             state.worldThumbnailRect = imageRect;
                             old = linkFont ? SelectObject(hdc, linkFont) : (valueFont ? SelectObject(hdc, valueFont) : nullptr);
-                            SetTextColor(hdc, RGB(0, 76, 156));
+                            SetTextColor(hdc, profilePalette.headerText);
                             RECT nameRect{68, y + 20, client.right - 12, y + 46};
                             DrawTextW(hdc, fieldValue.c_str(), static_cast<int>(fieldValue.size()), &nameRect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
                             state.worldNameRect = nameRect;
                             if (old) SelectObject(hdc, old);
                             state.fieldLinkRects.push_back({nameRect, i});
                             RECT line{12, y + rowHeight - 1, client.right - 12, y + rowHeight};
-                            FillRect(hdc, &line, GetSysColorBrush(COLOR_3DLIGHT));
+                            HBRUSH lineBrush = CreateSolidBrush(profilePalette.border); FillRect(hdc, &line, lineBrush); DeleteObject(lineBrush);
                         } else if (gShowGroupImages && field.linkType == 3) {
                             if (holder && !field.imageUrl.empty() && !field.linkId.empty() &&
                                 state.groupThumbnails.find(field.linkId) == state.groupThumbnails.end())
                                 beginProfileImageDownload(*holder, ProfileImageKind::GroupThumbnail, field.imageUrl, field.linkId);
                             HGDIOBJ old = labelFont ? SelectObject(hdc, labelFont) : nullptr;
-                            SetTextColor(hdc, GetSysColor(COLOR_GRAYTEXT));
+                            SetTextColor(hdc, profilePalette.mutedText);
                             RECT labelRect{12, y + 3, client.right - 12, y + 17};
                             DrawTextW(hdc, fieldLabel.c_str(), static_cast<int>(fieldLabel.size()), &labelRect, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                             if (old) SelectObject(hdc, old);
@@ -7835,22 +8021,22 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 drawProfileImage(imageGraphics, imageRect, imageIt == state.groupThumbnails.end() ? nullptr : imageIt->second.get(), true, false);
                             }
                             old = linkFont ? SelectObject(hdc, linkFont) : (valueFont ? SelectObject(hdc, valueFont) : nullptr);
-                            SetTextColor(hdc, RGB(0, 76, 156));
+                            SetTextColor(hdc, profilePalette.headerText);
                             RECT valueRect{12, y + 80, client.right - 12, y + rowHeight - 6};
                             DrawTextW(hdc, fieldValue.c_str(), static_cast<int>(fieldValue.size()), &valueRect,
                                 DT_WORDBREAK | DT_TOP | DT_NOPREFIX | DT_EDITCONTROL);
                             state.fieldLinkRects.push_back({valueRect, i});
                             if (old) SelectObject(hdc, old);
                             RECT line{12, y + rowHeight - 1, client.right - 12, y + rowHeight};
-                            FillRect(hdc, &line, GetSysColorBrush(COLOR_3DLIGHT));
+                            HBRUSH lineBrush = CreateSolidBrush(profilePalette.border); FillRect(hdc, &line, lineBrush); DeleteObject(lineBrush);
                         } else {
                             HGDIOBJ old = labelFont ? SelectObject(hdc, labelFont) : nullptr;
-                            SetTextColor(hdc, GetSysColor(COLOR_GRAYTEXT));
+                            SetTextColor(hdc, profilePalette.mutedText);
                             RECT labelRect{12, y + 3, client.right - 12, y + 17};
                             DrawTextW(hdc, fieldLabel.c_str(), static_cast<int>(fieldLabel.size()), &labelRect, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                             if (old) SelectObject(hdc, old);
                             old = (field.hyperlink && linkFont) ? SelectObject(hdc, linkFont) : (valueFont ? SelectObject(hdc, valueFont) : nullptr);
-                            SetTextColor(hdc, field.hyperlink ? RGB(0, 76, 156) : GetSysColor(COLOR_WINDOWTEXT));
+                            SetTextColor(hdc, field.hyperlink ? profilePalette.headerText : profilePalette.text);
                             RECT valueRect{12, y + 18, client.right - 12, y + rowHeight - 4};
                             const std::wstring value = fieldValue;
                             DrawTextW(hdc, value.c_str(), static_cast<int>(value.size()), &valueRect,
@@ -7858,7 +8044,7 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             if (field.hyperlink && field.linkType != 0) state.fieldLinkRects.push_back({valueRect, i});
                             if (old) SelectObject(hdc, old);
                             RECT line{12, y + rowHeight - 1, client.right - 12, y + rowHeight};
-                            FillRect(hdc, &line, GetSysColorBrush(COLOR_3DLIGHT));
+                            HBRUSH lineBrush = CreateSolidBrush(profilePalette.border); FillRect(hdc, &line, lineBrush); DeleteObject(lineBrush);
                             if (field.avatarLink) state.avatarDetailRowRect = row;
                             if (field.hyperlink && field.linkType == 1) state.discordLinkRect = row;
                             if (field.expandable) state.groupsToggleRect = row;
@@ -7874,7 +8060,7 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (state.mutualLoading) {
                 drawProfileLoadingAnimation(hdc, client, state.loadingFrame);
             } else if (!state.mutualError.empty()) {
-                SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(150, 45, 45));
+                SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, gUiTheme == VRC_THEME_VALENTINE ? RGB(160, 62, 88) : RGB(150, 45, 45));
                 RECT errorRect{12, kProfileContentTop + 30, client.right - 12, client.bottom - 45};
                 DrawTextW(hdc, state.mutualError.c_str(), static_cast<int>(state.mutualError.size()), &errorRect,
                     DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
@@ -8146,6 +8332,7 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         AppendMenuW(menu, MF_STRING, IDM_ROOM_OPEN, uiText(L"查看房間資訊").c_str());
                         AppendMenuW(menu, MF_STRING, IDM_ROOM_COPY, uiText(L"複製完整房間 ID").c_str());
                         gContextRoomLocation = field.linkId;
+                        applyPopupMenuTheme(menu);
                         TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, screen.x, screen.y, 0, hwnd, nullptr);
                         DestroyMenu(menu);
                     }
@@ -8175,7 +8362,8 @@ LRESULT CALLBACK ProfileWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 AppendMenuW(menu, MF_STRING, 7804, uiText(L"Boop").c_str());
                 if (gShowUnfriendAction) AppendMenuW(menu, MF_STRING, 7806, uiText(L"解除好友…").c_str());
                 if (gShowBlockAction) AppendMenuW(menu, MF_STRING, 7807, uiText(L"加入黑名單…").c_str());
-                TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, screen.x, screen.y, 0, hwnd, nullptr); DestroyMenu(menu);
+                applyPopupMenuTheme(menu);
+                        TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, screen.x, screen.y, 0, hwnd, nullptr); DestroyMenu(menu);
             }
             return 0;
         }
@@ -8523,6 +8711,7 @@ void openUserProfileWindow(const Json& user) {
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VSCROLL | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 320, 630, gMain, nullptr, GetModuleHandleW(nullptr), holder);
     if (!window) { delete holder; return; }
+    if (gUiTheme == VRC_THEME_VALENTINE) applySecondaryWindowTheme(window, true);
     ShowWindow(window, SW_SHOW);
     UpdateWindow(window);
     const std::weak_ptr<ProfileWindowState> weak = state;
@@ -8620,6 +8809,7 @@ void openWorldInfoCard(const Json& world) {
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VSCROLL | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 320, 630, gMain, nullptr, GetModuleHandleW(nullptr), holder);
     if (!window) { delete holder; return; }
+    if (gUiTheme == VRC_THEME_VALENTINE) applySecondaryWindowTheme(window, true);
     ShowWindow(window, SW_SHOW); UpdateWindow(window);
     std::weak_ptr<ProfileWindowState> weak = state;
     if (gShowWorldImages) beginProfileImageDownload(weak, ProfileImageKind::Banner, state->bannerUrl);
@@ -8638,6 +8828,7 @@ void openGroupInfoCard(const std::string& groupId) {
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VSCROLL | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 320, 630, gMain, nullptr, GetModuleHandleW(nullptr), holder);
     if (!window) { delete holder; return; }
+    if (gUiTheme == VRC_THEME_VALENTINE) applySecondaryWindowTheme(window, true);
     ShowWindow(window, SW_SHOW); UpdateWindow(window);
     const HWND targetWindow = window; std::weak_ptr<ProfileWindowState> weak = state;
     std::thread([targetWindow, weak, groupId]() {
@@ -8670,6 +8861,7 @@ void openInstanceInfoCard(const std::string& location) {
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VSCROLL | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 320, 630, gMain, nullptr, GetModuleHandleW(nullptr), holder);
     if (!window) { delete holder; return; }
+    if (gUiTheme == VRC_THEME_VALENTINE) applySecondaryWindowTheme(window, true);
     ShowWindow(window, SW_SHOW); UpdateWindow(window);
     const HWND targetWindow = window; std::weak_ptr<ProfileWindowState> weak = state;
     std::thread([targetWindow, weak, location, worldId, instanceId]() {
@@ -8752,6 +8944,7 @@ void showWorldFavoriteContextMenu(HWND hwnd, const std::shared_ptr<ProfileWindow
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 7902, uiText(L"複製世界 ID").c_str());
+    applyPopupMenuTheme(menu);
     const UINT command = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
         screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
@@ -8806,6 +8999,7 @@ void showFavoriteAssetContextMenu(HWND hwnd, const Json& item, bool avatar, POIN
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_FAVORITE_SHARE, uiText(L"複製分享連結").c_str());
     AppendMenuW(menu, MF_STRING, IDM_FAVORITE_REMOVE, uiText(L"取消收藏…").c_str());
+    applyPopupMenuTheme(menu);
     const UINT command = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
     if (!command) return;
@@ -8886,6 +9080,7 @@ void showUserFavoriteContextMenu(HWND hwnd, const Json& user, POINT screenPoint)
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 7950, uiText(L"複製使用者 ID").c_str());
+    applyPopupMenuTheme(menu);
     const UINT command = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
     if (command == 7950) { copyTextToClipboard(hwnd, utf8ToWide(userId)); return; }
@@ -8920,6 +9115,7 @@ void showUploadedAvatarContextMenu(HWND hwnd, const Json& avatar, POINT screenPo
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_AVATAR_SHARE, uiText(L"複製分享連結").c_str());
     AppendMenuW(menu, MF_STRING, IDM_AVATAR_DELETE, uiText(L"刪除此 Avatar…").c_str());
+    applyPopupMenuTheme(menu);
     const UINT command = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
     if (command == IDM_AVATAR_SHARE) {
@@ -9332,8 +9528,10 @@ void setView(ViewKind view) {
         if (isFriendLocations) extended &= ~LVS_EX_FULLROWSELECT;
         else extended |= LVS_EX_FULLROWSELECT;
         ListView_SetExtendedListViewStyle(gList, extended);
-        ListView_SetBkColor(gList, GetSysColor(COLOR_WINDOW));
-        ListView_SetTextBkColor(gList, GetSysColor(COLOR_WINDOW));
+        ListView_SetBkColor(gList, VrcClassicGetThemePalette(gUiTheme).surface);
+        ListView_SetTextBkColor(gList, VrcClassicGetThemePalette(gUiTheme).surface);
+        ListView_SetTextColor(gList, VrcClassicGetThemePalette(gUiTheme).text);
+        HWND header = ListView_GetHeader(gList);
     }
     ShowWindow(gSearch, (view != ViewKind::Overview) ? SW_SHOW : SW_HIDE);
     ShowWindow(gSearchClear, (view != ViewKind::Overview) ? SW_SHOW : SW_HIDE);
@@ -9530,8 +9728,9 @@ void drawHourglassFrame(HDC dc, int cx, int cy, unsigned frame) {
     const double radians = angle * 3.14159265358979323846 / 180.0;
     const double cs = cos(radians), sn = sin(radians);
     constexpr int pixel = 2;
-    HBRUSH outlineBrush = CreateSolidBrush(RGB(45, 48, 52));
-    HBRUSH sandBrush = CreateSolidBrush(RGB(218, 167, 66));
+    const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+    HBRUSH outlineBrush = CreateSolidBrush(gUiTheme == VRC_THEME_VALENTINE ? palette.border : RGB(45, 48, 52));
+    HBRUSH sandBrush = CreateSolidBrush(gUiTheme == VRC_THEME_VALENTINE ? palette.header : RGB(218, 167, 66));
     for (int row = 0; row < 7; ++row) {
         for (int col = 0; col < 5; ++col) {
             const char ch = pattern[row][col];
@@ -9560,11 +9759,20 @@ LRESULT CALLBACK TransferPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC dc = CreateCompatibleDC(target);
         HBITMAP bitmap = CreateCompatibleBitmap(target, std::max(1, w), std::max(1, h));
         HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
-        HBRUSH face = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
+        const VrcThemePalette transferPalette = VrcClassicGetThemePalette(gUiTheme);
+        HBRUSH face = CreateSolidBrush(gUiTheme == VRC_THEME_VALENTINE ? transferPalette.surface : GetSysColor(COLOR_BTNFACE));
         FillRect(dc, &rc, face); DeleteObject(face);
-        DrawEdge(dc, &rc, EDGE_RAISED, BF_RECT);
+        if (gUiTheme == VRC_THEME_VALENTINE) {
+            HPEN edge = CreatePen(PS_SOLID, 1, transferPalette.border);
+            HGDIOBJ oldEdge = SelectObject(dc, edge);
+            HGDIOBJ oldFill = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+            RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
+            SelectObject(dc, oldFill); SelectObject(dc, oldEdge); DeleteObject(edge);
+        } else {
+            DrawEdge(dc, &rc, EDGE_RAISED, BF_RECT);
+        }
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+        SetTextColor(dc, gUiTheme == VRC_THEME_VALENTINE ? transferPalette.headerText : GetSysColor(COLOR_BTNTEXT));
         HFONT title = CreateFontW(-15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
             gUiLanguage == 2 ? HANGUL_CHARSET : DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, gUiFontFace.c_str());
@@ -9572,25 +9780,39 @@ LRESULT CALLBACK TransferPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT tr{12, 9, w - 12, 31}; { const std::wstring text = uiText(L"VRC Classic — 網路資料傳輸"); DrawTextW(dc, text.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE); }
         SelectObject(dc, oldFont); DeleteObject(title);
         const TransferPhase phase = gTransferPhase;
-        // Archived Windows 98 icons are used for the endpoints. Keep a GDI fallback
-        // so the animation still works if the optional assets folder is missing.
-        if (gComputerIcon) {
+        // Use the original Windows 98 endpoint pictograms in WindowsUI. In
+        // VALENTINE, use rose-duotone versions of those same pixel-art assets.
+        if (gUiTheme == VRC_THEME_VALENTINE && gValentineTransferComputerBitmap &&
+            gValentineTransferComputerBitmap->GetLastStatus() == Gdiplus::Ok) {
+            Gdiplus::Graphics themedGraphics(dc);
+            themedGraphics.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+            themedGraphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            themedGraphics.DrawImage(gValentineTransferComputerBitmap.get(), Gdiplus::Rect(34, 51, 48, 48));
+        } else if (gComputerIcon) {
             DrawIconEx(dc, 34, 51, gComputerIcon, 44, 44, 0, nullptr, DI_NORMAL);
         } else {
-            HPEN p = CreatePen(PS_SOLID, 1, RGB(55,55,55)); HGDIOBJ op = SelectObject(dc,p);
-            HBRUSH b = CreateSolidBrush(RGB(216,214,204)); HGDIOBJ ob = SelectObject(dc,b);
+            const COLORREF outline = RGB(55,55,55), shell = RGB(216,214,204), screenColor = RGB(13,48,58);
+            HPEN p = CreatePen(PS_SOLID, 1, outline); HGDIOBJ op = SelectObject(dc,p);
+            HBRUSH b = CreateSolidBrush(shell); HGDIOBJ ob = SelectObject(dc,b);
             Rectangle(dc,25,48,105,106); SelectObject(dc,ob); DeleteObject(b);
-            b = CreateSolidBrush(RGB(13,48,58)); ob = SelectObject(dc,b); Rectangle(dc,32,55,98,94);
+            b = CreateSolidBrush(screenColor); ob = SelectObject(dc,b); Rectangle(dc,32,55,98,94);
             SelectObject(dc,ob); DeleteObject(b);
             MoveToEx(dc,65,106,nullptr); LineTo(dc,65,114); LineTo(dc,52,117);
             MoveToEx(dc,65,114,nullptr); LineTo(dc,79,117); MoveToEx(dc,45,118,nullptr); LineTo(dc,85,118);
             SelectObject(dc,op); DeleteObject(p);
         }
-        if (gServerIcon) {
+        if (gUiTheme == VRC_THEME_VALENTINE && gValentineTransferServerBitmap &&
+            gValentineTransferServerBitmap->GetLastStatus() == Gdiplus::Ok) {
+            Gdiplus::Graphics themedGraphics(dc);
+            themedGraphics.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+            themedGraphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            themedGraphics.DrawImage(gValentineTransferServerBitmap.get(), Gdiplus::Rect(w - 86, 51, 48, 48));
+        } else if (gServerIcon) {
             DrawIconEx(dc, w - 82, 51, gServerIcon, 40, 40, 0, nullptr, DI_NORMAL);
         } else {
-            HPEN p = CreatePen(PS_SOLID, 1, RGB(55,55,55)); HGDIOBJ op = SelectObject(dc,p);
-            HBRUSH b = CreateSolidBrush(RGB(220,222,224)); HGDIOBJ ob = SelectObject(dc,b);
+            const COLORREF outline = RGB(55,55,55), shell = RGB(220,222,224);
+            HPEN p = CreatePen(PS_SOLID, 1, outline); HGDIOBJ op = SelectObject(dc,p);
+            HBRUSH b = CreateSolidBrush(shell); HGDIOBJ ob = SelectObject(dc,b);
             Rectangle(dc,w-102,45,w-35,121); SelectObject(dc,ob); DeleteObject(b);
             for (int row=0; row<3; ++row) { int y=51+row*22; Rectangle(dc,w-94,y,w-43,y+17); MoveToEx(dc,w-87,y+8,nullptr); LineTo(dc,w-59,y+8); }
             SelectObject(dc,op); DeleteObject(p);
@@ -9616,21 +9838,21 @@ LRESULT CALLBACK TransferPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int span = std::max(80, w - 260);
         const unsigned travelFrame = std::min(5u, static_cast<unsigned>(phaseElapsed / 75));
         if (phase == TransferPhase::Sending) {
-            drawWaveMark(dc, 83, 75, true, RGB(30,120,170));
+            drawWaveMark(dc, 83, 75, true, gUiTheme == VRC_THEME_VALENTINE ? RGB(192, 105, 139) : RGB(30,120,170));
             const int x = 112 + static_cast<int>(travelFrame) * span / 5;
-            HBRUSH packet = CreateSolidBrush(RGB(40,145,205)); HGDIOBJ old = SelectObject(dc,packet);
+            HBRUSH packet = CreateSolidBrush(gUiTheme == VRC_THEME_VALENTINE ? RGB(222, 132, 164) : RGB(40,145,205)); HGDIOBJ old = SelectObject(dc,packet);
             Ellipse(dc,x-5,70,x+5,80); SelectObject(dc,old); DeleteObject(packet);
         } else if (phase == TransferPhase::Receiving) {
-            drawWaveMark(dc, w - 91, 75, false, RGB(30,120,170));
+            drawWaveMark(dc, w - 91, 75, false, gUiTheme == VRC_THEME_VALENTINE ? RGB(192, 105, 139) : RGB(30,120,170));
             const int x = (w - 112) - static_cast<int>(travelFrame) * span / 5;
-            HBRUSH packet = CreateSolidBrush(RGB(40,145,205)); HGDIOBJ old = SelectObject(dc,packet);
+            HBRUSH packet = CreateSolidBrush(gUiTheme == VRC_THEME_VALENTINE ? RGB(222, 132, 164) : RGB(40,145,205)); HGDIOBJ old = SelectObject(dc,packet);
             Ellipse(dc,x-5,70,x+5,80); SelectObject(dc,old); DeleteObject(packet);
         }
         HFONT labelFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             gUiLanguage == 2 ? HANGUL_CHARSET : DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, gUiFontFace.c_str());
         oldFont = SelectObject(dc, labelFont);
-        SetTextColor(dc, RGB(25, 60, 85));
+        SetTextColor(dc, gUiTheme == VRC_THEME_VALENTINE ? transferPalette.text : RGB(25, 60, 85));
         RECT pc{20, 123, 112, 142}; { const std::wstring text = uiText(L"本機電腦"); DrawTextW(dc, text.c_str(), -1, &pc, DT_CENTER | DT_VCENTER | DT_SINGLELINE); }
         RECT srv{w - 115, 123, w - 20, 142}; { const std::wstring text = uiText(L"VRChat 伺服器"); DrawTextW(dc, text.c_str(), -1, &srv, DT_CENTER | DT_VCENTER | DT_SINGLELINE); }
         RECT caption{116, 112, w - 116, 147};
@@ -9836,6 +10058,7 @@ void showProxySettings() {
         uiText(L"HTTP／HTTPS Proxy 設定…").c_str(), WS_CAPTION | WS_SYSMENU | WS_POPUP,
         CW_USEDEFAULT, CW_USEDEFAULT, 610, 365, dialogOwner, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!gProxyDialog) return;
+    if (gUiTheme == VRC_THEME_VALENTINE) applySecondaryWindowTheme(gProxyDialog, true);
     EnableWindow(dialogOwner, FALSE); ShowWindow(gProxyDialog, SW_SHOW); UpdateWindow(gProxyDialog);
     MSG msg;
     while (IsWindow(gProxyDialog)) {
@@ -9947,6 +10170,7 @@ void showNotificationSoundSettings() {
         uiText(L"VRC Classic — 通知音效設定").c_str(), WS_CAPTION | WS_SYSMENU | WS_POPUP,
         CW_USEDEFAULT, CW_USEDEFAULT, 850, 405, dialogOwner, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!gSoundDialog) return;
+    if (gUiTheme == VRC_THEME_VALENTINE) applySecondaryWindowTheme(gSoundDialog, true);
     EnableWindow(dialogOwner, FALSE); ShowWindow(gSoundDialog, SW_SHOW); UpdateWindow(gSoundDialog);
     MSG msg;
     while (IsWindow(gSoundDialog)) {
@@ -10080,6 +10304,32 @@ void layoutSettingsWindow(HWND hwnd) {
 }
 LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_ERASEBKGND: {
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+        HBRUSH brush = gThemeWindowBrush ? gThemeWindowBrush : CreateSolidBrush(palette.window);
+        FillRect(reinterpret_cast<HDC>(wp), &rc, brush);
+        if (!gThemeWindowBrush) DeleteObject(brush);
+        return 1;
+    }
+    case WM_CTLCOLORMSGBOX:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSCROLLBAR: {
+        HDC dc = reinterpret_cast<HDC>(wp);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+        const bool scrollbar = msg == WM_CTLCOLORSCROLLBAR;
+        const bool content = msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX || msg == WM_CTLCOLORBTN;
+        SetTextColor(dc, palette.text);
+        SetBkColor(dc, scrollbar ? palette.surfaceAlt : (content ? palette.surface : palette.window));
+        // Opaque text backgrounds avoid stale glyph backing pixels on systems
+        // without DWM composition (notably older Windows / classic themes).
+        SetBkMode(dc, OPAQUE);
+        HBRUSH brush = (content || scrollbar) ? gThemeSurfaceBrush : gThemeWindowBrush;
+        return reinterpret_cast<LRESULT>(brush ? brush : GetSysColorBrush(COLOR_BTNFACE));
+    }
     case WM_CREATE: {
         gSettingsWindow=hwnd; gSettingsPageControls.clear();
         gSettingsTab=CreateWindowExW(0,WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|WS_TABSTOP,
@@ -10351,20 +10601,1554 @@ void openSettingsWindow() {
         uiText(L"VRC Classic — 程式設定").c_str(),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
         CW_USEDEFAULT,CW_USEDEFAULT,920,640,gMain,nullptr,GetModuleHandleW(nullptr),nullptr);
     if (!window) return;
+    if (gUiTheme == VRC_THEME_VALENTINE) applySecondaryWindowTheme(window, true);
     ShowWindow(window,SW_SHOW); UpdateWindow(window);
+}
+
+bool loadValentineBitmapResource(int resourceId, std::unique_ptr<Gdiplus::Bitmap>& bitmap, IStream*& streamHold) {
+    if (bitmap) return true;
+    HMODULE module = GetModuleHandleW(nullptr);
+    HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
+    if (!resource) return false;
+    HGLOBAL loaded = LoadResource(module, resource);
+    const DWORD size = SizeofResource(module, resource);
+    const void* bytes = loaded ? LockResource(loaded) : nullptr;
+    if (!bytes || size == 0) return false;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (!memory) return false;
+    void* target = GlobalLock(memory);
+    if (!target) { GlobalFree(memory); return false; }
+    memcpy(target, bytes, size);
+    GlobalUnlock(memory);
+    IStream* stream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(memory, TRUE, &stream))) { GlobalFree(memory); return false; }
+    std::unique_ptr<Gdiplus::Bitmap> candidate;
+    try {
+        candidate.reset(new Gdiplus::Bitmap(stream));
+    } catch (...) {
+        stream->Release();
+        return false;
+    }
+    if (!candidate || candidate->GetLastStatus() != Gdiplus::Ok ||
+        candidate->GetWidth() == 0 || candidate->GetHeight() == 0) {
+        stream->Release();
+        return false;
+    }
+    streamHold = stream;
+    bitmap = std::move(candidate);
+    return true;
+}
+
+void loadValentineThemeResources() {
+    loadValentineBitmapResource(IDR_VALENTINE_HEADER, gValentineHeaderBitmap, gValentineHeaderStream);
+    loadValentineBitmapResource(IDR_VALENTINE_WATERMARK, gValentineWatermarkBitmap, gValentineWatermarkStream);
+    loadValentineBitmapResource(IDR_VALENTINE_BUTTON, gValentineButtonBitmap, gValentineButtonStream);
+    loadValentineBitmapResource(IDR_VALENTINE_MENU, gValentineMenuBitmap, gValentineMenuStream);
+    loadValentineBitmapResource(IDR_VALENTINE_TRANSFER_COMPUTER,
+        gValentineTransferComputerBitmap, gValentineTransferComputerStream);
+    loadValentineBitmapResource(IDR_VALENTINE_TRANSFER_SERVER,
+        gValentineTransferServerBitmap, gValentineTransferServerStream);
+}
+
+std::wstring menuItemDisplayText(HMENU menu, int position) {
+    wchar_t buffer[256]{};
+    const int length = GetMenuStringW(menu, static_cast<UINT>(position), buffer,
+        static_cast<int>(std::size(buffer)), MF_BYPOSITION);
+    std::wstring text(buffer, length > 0 ? static_cast<size_t>(length) : 0);
+    // The custom caption does not show mnemonic underlines. Drop the ampersand
+    // markers and leave the mnemonic letter in its conventional parentheses.
+    text.erase(std::remove(text.begin(), text.end(), L'&'), text.end());
+    return text;
+}
+
+// SM_CXPADDEDBORDER is a single system metric shared by both axes;
+// Windows exposes one padded-border metric for the caption frame; use it on both axes.
+int valentineFrameBorderX() {
+    const int frame = static_cast<int>(GetSystemMetrics(SM_CXSIZEFRAME));
+    const int padded = static_cast<int>(GetSystemMetrics(SM_CXPADDEDBORDER));
+    return (std::max)(4, frame + padded);
+}
+
+int valentineFrameBorderY() {
+    const int frame = static_cast<int>(GetSystemMetrics(SM_CYSIZEFRAME));
+    const int padded = static_cast<int>(GetSystemMetrics(SM_CXPADDEDBORDER));
+    return (std::max)(4, frame + padded);
+}
+
+std::vector<RECT> getValentineMenuItemRects(HWND hwnd, int windowWidth) {
+    std::vector<RECT> rects;
+    if (!gMainMenu) return rects;
+    HDC dc = GetWindowDC(hwnd);
+    if (!dc) return rects;
+    HFONT font = gFont ? static_cast<HFONT>(gFont) : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    const int borderX = valentineFrameBorderX();
+    const int borderY = valentineFrameBorderY();
+    int x = borderX + 8;
+    const int y = borderY + kValentineCaptionHeight;
+    const int h = kValentineMenuHeight;
+    const int count = GetMenuItemCount(gMainMenu);
+    for (int i = 0; i < count; ++i) {
+        const std::wstring label = menuItemDisplayText(gMainMenu, i);
+        SIZE size{};
+        GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &size);
+        const int measuredWidth = static_cast<int>(size.cx);
+        const int width = (std::max)(44, measuredWidth + 24);
+        rects.push_back(RECT{x, y, std::min(windowWidth - borderX, x + width), y + h});
+        x += width;
+    }
+    SelectObject(dc, oldFont);
+    ReleaseDC(hwnd, dc);
+    return rects;
+}
+
+void drawValentineButtonSprite(Gdiplus::Graphics& graphics, const Gdiplus::Rect& target, bool pressed) {
+    if (!gValentineButtonBitmap || target.Width <= 0 || target.Height <= 0) return;
+    const int sourceWidth = static_cast<int>(gValentineButtonBitmap->GetWidth());
+    const int sourceHeight = static_cast<int>(gValentineButtonBitmap->GetHeight()) / 2;
+    if (sourceWidth <= 0 || sourceHeight <= 0) return;
+
+    // The supplied sprite contains two 38x21 states. Keep its rounded corners
+    // intact and stretch only the middle cells so large controls do not look blurry.
+    const int sourceCapX = std::min(6, sourceWidth / 3);
+    const int sourceCapY = std::min(6, sourceHeight / 3);
+    const int destCapX = std::min(sourceCapX, target.Width / 2);
+    const int destCapY = std::min(sourceCapY, target.Height / 2);
+    const int srcX[4] = { 0, sourceCapX, sourceWidth - sourceCapX, sourceWidth };
+    const int srcY[4] = { 0, sourceCapY, sourceHeight - sourceCapY, sourceHeight };
+    const int dstX[4] = { target.X, target.X + destCapX, target.X + target.Width - destCapX, target.X + target.Width };
+    const int dstY[4] = { target.Y, target.Y + destCapY, target.Y + target.Height - destCapY, target.Y + target.Height };
+    const int stateY = pressed ? sourceHeight : 0;
+
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            const int sw = srcX[col + 1] - srcX[col];
+            const int sh = srcY[row + 1] - srcY[row];
+            const int dw = dstX[col + 1] - dstX[col];
+            const int dh = dstY[row + 1] - dstY[row];
+            if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) continue;
+            graphics.DrawImage(gValentineButtonBitmap.get(),
+                Gdiplus::Rect(dstX[col], dstY[row], dw, dh),
+                srcX[col], stateY + srcY[row], sw, sh, Gdiplus::UnitPixel);
+        }
+    }
+}
+
+void drawValentineButtonFace(Gdiplus::Graphics& graphics, const Gdiplus::RectF& area,
+    bool hot, bool pressed, bool enabled) {
+    if (area.Width <= 0 || area.Height <= 0) return;
+    const Gdiplus::REAL radius = (std::min)(5.0f, (std::min)(area.Width, area.Height) / 3.0f);
+    Gdiplus::GraphicsPath path;
+    path.AddArc(area.X, area.Y, radius * 2, radius * 2, 180, 90);
+    path.AddArc(area.X + area.Width - radius * 2, area.Y, radius * 2, radius * 2, 270, 90);
+    path.AddArc(area.X + area.Width - radius * 2, area.Y + area.Height - radius * 2, radius * 2, radius * 2, 0, 90);
+    path.AddArc(area.X, area.Y + area.Height - radius * 2, radius * 2, radius * 2, 90, 90);
+    path.CloseFigure();
+
+    const VrcThemePalette palette = VrcClassicGetThemePalette(VRC_THEME_VALENTINE);
+    const auto toGdi = [](COLORREF color) {
+        return Gdiplus::Color(255, GetRValue(color), GetGValue(color), GetBValue(color));
+    };
+    Gdiplus::Color top = toGdi(palette.surface);
+    Gdiplus::Color bottom = toGdi(palette.surfaceAlt);
+    const Gdiplus::Color edge = toGdi(palette.border);
+    if (!enabled) {
+        top = toGdi(palette.disabledSurface);
+        bottom = toGdi(palette.window);
+    } else if (pressed) {
+        top = toGdi(palette.selection);
+        bottom = toGdi(palette.surfaceAlt);
+    } else if (hot) {
+        top = toGdi(palette.surface);
+        bottom = toGdi(palette.borderHighlight);
+    }
+    if (area.Width > 3.0f && area.Height > 3.0f) {
+        Gdiplus::RectF shadowArea(area.X + 0.5f, area.Y + 1.0f, area.Width - 1.0f, area.Height - 1.0f);
+        Gdiplus::GraphicsPath shadowPath;
+        const Gdiplus::REAL shadowRadius = (std::min)(radius, (std::min)(shadowArea.Width, shadowArea.Height) / 3.0f);
+        shadowPath.AddArc(shadowArea.X, shadowArea.Y, shadowRadius * 2, shadowRadius * 2, 180, 90);
+        shadowPath.AddArc(shadowArea.X + shadowArea.Width - shadowRadius * 2, shadowArea.Y, shadowRadius * 2, shadowRadius * 2, 270, 90);
+        shadowPath.AddArc(shadowArea.X + shadowArea.Width - shadowRadius * 2, shadowArea.Y + shadowArea.Height - shadowRadius * 2, shadowRadius * 2, shadowRadius * 2, 0, 90);
+        shadowPath.AddArc(shadowArea.X, shadowArea.Y + shadowArea.Height - shadowRadius * 2, shadowRadius * 2, shadowRadius * 2, 90, 90);
+        shadowPath.CloseFigure();
+        Gdiplus::SolidBrush shadow(Gdiplus::Color(24, 105, 58, 72));
+        graphics.FillPath(&shadow, &shadowPath);
+    }
+    Gdiplus::LinearGradientBrush fill(area, top, bottom, Gdiplus::LinearGradientModeVertical);
+    Gdiplus::Pen border(edge, 0.85f);
+    border.SetAlignment(Gdiplus::PenAlignmentInset);
+    graphics.FillPath(&fill, &path);
+    graphics.DrawPath(&border, &path);
+    // A restrained top-edge sheen makes the button read as a finished control
+    // without adding the old black Windows hover/focus outline.
+    if (enabled && !pressed && area.Height > 10.0f) {
+        Gdiplus::Pen sheen(Gdiplus::Color(hot ? 190 : 125, 255, 255, 255), 0.8f);
+        graphics.DrawLine(&sheen, area.X + radius, area.Y + 1.0f,
+            area.X + area.Width - radius, area.Y + 1.0f);
+    }
+}
+
+void drawValentineCaptionButton(Gdiplus::Graphics& graphics, const RECT& rect, int kind, bool hot, bool pressed) {
+    const Gdiplus::RectF area(static_cast<Gdiplus::REAL>(rect.left), static_cast<Gdiplus::REAL>(rect.top),
+        static_cast<Gdiplus::REAL>(rect.right - rect.left), static_cast<Gdiplus::REAL>(rect.bottom - rect.top));
+    drawValentineButtonFace(graphics, area, hot, pressed, true);
+    Gdiplus::Pen glyph(kind == 2 ? Gdiplus::Color(255, 176, 55, 80) : Gdiplus::Color(255, 120, 75, 91), 1.5f);
+    const float cx = static_cast<float>(rect.left + rect.right) / 2.0f;
+    const float cy = static_cast<float>(rect.top + rect.bottom) / 2.0f;
+    if (kind == 0) {
+        graphics.DrawLine(&glyph, cx - 5, cy + 2, cx + 5, cy + 2);
+    } else if (kind == 1) {
+        graphics.DrawRectangle(&glyph, Gdiplus::RectF(cx - 5, cy - 5, 10, 10));
+    } else {
+        graphics.DrawLine(&glyph, cx - 4, cy - 4, cx + 4, cy + 4);
+        graphics.DrawLine(&glyph, cx + 4, cy - 4, cx - 4, cy + 4);
+    }
+}
+
+void drawValentineHeaderTexture(Gdiplus::Graphics& graphics, int x, int y, int width, int height) {
+    // Use one full-width draw of the original decorative band. The previous
+    // 481px tile repeat exposed hard vertical seams on wide main windows.
+    // Only the horizontal axis is scaled; the selected 30px source band keeps
+    // its native vertical proportions and is rendered exactly once.
+    if (!gValentineHeaderBitmap || width <= 0 || height <= 0) return;
+    const int imageWidth = static_cast<int>(gValentineHeaderBitmap->GetWidth());
+    const int imageHeight = static_cast<int>(gValentineHeaderBitmap->GetHeight());
+    if (imageWidth <= 0 || imageHeight <= 0) return;
+    const int sourceY = (std::min)(65, (std::max)(0, imageHeight - height));
+    const int drawHeight = (std::min)(height, imageHeight - sourceY);
+    if (drawHeight <= 0) return;
+    const int drawY = y + (height - drawHeight) / 2;
+    Gdiplus::ImageAttributes attributes;
+    Gdiplus::ColorMatrix matrix{};
+    matrix.m[0][0] = 1.0f; matrix.m[1][1] = 1.0f; matrix.m[2][2] = 1.0f;
+    matrix.m[3][3] = 0.96f; matrix.m[4][4] = 1.0f;
+    attributes.SetColorMatrix(&matrix, Gdiplus::ColorMatrixFlagsDefault, Gdiplus::ColorAdjustTypeBitmap);
+    graphics.DrawImage(gValentineHeaderBitmap.get(),
+        Gdiplus::Rect(x, drawY, width, drawHeight),
+        0, sourceY, imageWidth, drawHeight, Gdiplus::UnitPixel, &attributes);
+}
+
+void drawValentineChromeTexture(Gdiplus::Graphics& graphics, int x, int y, int width, int height) {
+    // Stretch the 167x24 ornament once across the menu row instead of tiling
+    // it; this avoids visible vertical joins while preserving its 24px height.
+    if (!gValentineMenuBitmap || width <= 0 || height <= 0) return;
+    const int tileWidth = static_cast<int>(gValentineMenuBitmap->GetWidth());
+    const int tileHeight = static_cast<int>(gValentineMenuBitmap->GetHeight());
+    if (tileWidth <= 0 || tileHeight <= 0) return;
+    const int drawHeight = (std::min)(tileHeight, height);
+    const int sourceY = (tileHeight - drawHeight) / 2;
+    const int drawY = y + (height - drawHeight) / 2;
+    Gdiplus::ImageAttributes attributes;
+    Gdiplus::ColorMatrix matrix{};
+    matrix.m[0][0] = 1.0f; matrix.m[1][1] = 1.0f; matrix.m[2][2] = 1.0f;
+    matrix.m[3][3] = 0.78f; matrix.m[4][4] = 1.0f;
+    attributes.SetColorMatrix(&matrix, Gdiplus::ColorMatrixFlagsDefault, Gdiplus::ColorAdjustTypeBitmap);
+    graphics.DrawImage(gValentineMenuBitmap.get(),
+        Gdiplus::Rect(x, drawY, width, drawHeight),
+        0, sourceY, tileWidth, drawHeight, Gdiplus::UnitPixel, &attributes);
+}
+
+void paintValentineNonClient(HWND hwnd) {
+    if (gUiTheme != VRC_THEME_VALENTINE) return;
+    RECT windowRect{};
+    if (!GetWindowRect(hwnd, &windowRect)) return;
+    const int width = windowRect.right - windowRect.left;
+    const int height = windowRect.bottom - windowRect.top;
+    if (width <= 0 || height <= 0) return;
+    const int borderX = valentineFrameBorderX();
+    const int borderY = valentineFrameBorderY();
+    HDC dc = GetWindowDC(hwnd);
+    if (!dc) return;
+    HFONT menuFont = gFont ? static_cast<HFONT>(gFont) : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HGDIOBJ oldMenuFont = SelectObject(dc, menuFont);
+    RECT chrome{borderX, borderY, width - borderX, borderY + kValentineChromeHeight};
+    const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+    HBRUSH base = CreateSolidBrush(palette.header);
+    FillRect(dc, &chrome, base);
+    DeleteObject(base);
+    {
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        // Use the original banner artwork for the caption and the compact
+        // 167x24 strip only for the menu row. Both are drawn at native height.
+        drawValentineHeaderTexture(graphics, borderX, borderY,
+            width - borderX * 2, kValentineCaptionHeight);
+        drawValentineChromeTexture(graphics, borderX, borderY + kValentineCaptionHeight,
+            width - borderX * 2, kValentineMenuHeight);
+        if (!gValentineHeaderBitmap && !gValentineMenuBitmap) {
+            Gdiplus::LinearGradientBrush fallback(
+                Gdiplus::Rect(borderX, borderY, width - borderX * 2, kValentineChromeHeight),
+                Gdiplus::Color(255, 255, 232, 238), Gdiplus::Color(255, 231, 185, 200),
+                Gdiplus::LinearGradientModeVertical);
+            graphics.FillRectangle(&fallback, borderX, borderY, width - borderX * 2, kValentineChromeHeight);
+        }
+        const int menuTop = borderY + kValentineCaptionHeight;
+        const int menuBottom = menuTop + kValentineMenuHeight;
+        const std::vector<RECT> menuRects = getValentineMenuItemRects(hwnd, width);
+        for (size_t i = 0; i < menuRects.size(); ++i) {
+            const RECT& item = menuRects[i];
+            if (static_cast<int>(i) == gValentineHotMenuItem) {
+                Gdiplus::Rect hot(item.left, item.top + 2, item.right - item.left, item.bottom - item.top - 4);
+                Gdiplus::LinearGradientBrush hotFill(hot, Gdiplus::Color(150, 255, 255, 255),
+                    Gdiplus::Color(170, 245, 190, 207), Gdiplus::LinearGradientModeVertical);
+                Gdiplus::Pen hotBorder(Gdiplus::Color(190, GetRValue(palette.borderHighlight),
+                    GetGValue(palette.borderHighlight), GetBValue(palette.borderHighlight)), 1.0f);
+                graphics.FillRectangle(&hotFill, hot);
+                graphics.DrawRectangle(&hotBorder, hot);
+            }
+            const std::wstring label = menuItemDisplayText(gMainMenu, static_cast<int>(i));
+            RECT textRect = item;
+            textRect.left += 12; textRect.right -= 8;
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, palette.headerText);
+            DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &textRect,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        Gdiplus::Pen separator(Gdiplus::Color(210, 194, 145, 161), 1.0f);
+        graphics.DrawLine(&separator, static_cast<Gdiplus::REAL>(borderX),
+            static_cast<Gdiplus::REAL>(menuBottom - 1), static_cast<Gdiplus::REAL>(width - borderX),
+            static_cast<Gdiplus::REAL>(menuBottom - 1));
+
+        const int buttonW = 38, buttonH = 20, gap = 3;
+        const int right = width - borderX - 7;
+        RECT closeRect{right - buttonW, borderY + 5, right, borderY + 5 + buttonH};
+        RECT maxRect{closeRect.left - gap - buttonW, closeRect.top, closeRect.left - gap, closeRect.bottom};
+        RECT minRect{maxRect.left - gap - buttonW, closeRect.top, maxRect.left - gap, closeRect.bottom};
+        drawValentineCaptionButton(graphics, minRect, 0, gValentineHotCaptionButton == 1, false);
+        drawValentineCaptionButton(graphics, maxRect, 1, gValentineHotCaptionButton == 2, IsZoomed(hwnd) != FALSE);
+        drawValentineCaptionButton(graphics, closeRect, 2, gValentineHotCaptionButton == 3, false);
+
+        HICON icon = reinterpret_cast<HICON>(SendMessageW(hwnd, WM_GETICON, ICON_SMALL, 0));
+        if (!icon) icon = reinterpret_cast<HICON>(SendMessageW(hwnd, WM_GETICON, ICON_BIG, 0));
+        if (!icon) icon = gAppIconSmall;
+        if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
+        if (icon) DrawIconEx(dc, borderX + 8, borderY + 7, icon, 18, 18, 0, nullptr, DI_NORMAL);
+        wchar_t title[256]{};
+        GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+        RECT titleRect{borderX + 32, borderY + 1, minRect.left - 8, borderY + kValentineCaptionHeight - 1};
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, palette.headerText);
+        HFONT titleFont = gFont ? static_cast<HFONT>(gFont) : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        HGDIOBJ oldTitleFont = SelectObject(dc, titleFont);
+        DrawTextW(dc, title, -1, &titleRect, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+        SelectObject(dc, oldTitleFont);
+    }
+    HPEN pen = CreatePen(PS_SOLID, 1, VrcClassicGetThemePalette(VRC_THEME_VALENTINE).border);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    Rectangle(dc, 0, 0, width, height);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+    SelectObject(dc, oldMenuFont);
+    ReleaseDC(hwnd, dc);
+}
+
+int valentineMenuIndexAt(HWND hwnd, POINT screenPoint) {
+    if (!gMainMenu) return -1;
+    RECT wr{}; if (!GetWindowRect(hwnd, &wr)) return -1;
+    const int by = valentineFrameBorderY();
+    const int localY = screenPoint.y - wr.top;
+    if (localY < by + kValentineCaptionHeight || localY >= by + kValentineChromeHeight) return -1;
+    const std::vector<RECT> rects = getValentineMenuItemRects(hwnd, wr.right - wr.left);
+    const int localX = screenPoint.x - wr.left;
+    for (size_t i = 0; i < rects.size(); ++i) {
+        if (localX >= rects[i].left && localX < rects[i].right) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void openValentineMenuAt(HWND hwnd, POINT screenPoint) {
+    const int index = valentineMenuIndexAt(hwnd, screenPoint);
+    if (index < 0 || !gMainMenu) return;
+    HMENU popup = GetSubMenu(gMainMenu, index);
+    if (!popup) return;
+    RECT wr{}; GetWindowRect(hwnd, &wr);
+    const int by = valentineFrameBorderY();
+    const std::vector<RECT> rects = getValentineMenuItemRects(hwnd, wr.right - wr.left);
+    if (index >= static_cast<int>(rects.size())) return;
+    const RECT& item = rects[index];
+    applyPopupMenuTheme(popup);
+                        TrackPopupMenu(popup, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+        wr.left + item.left, wr.top + by + kValentineChromeHeight, 0, hwnd, nullptr);
+}
+
+void paintValentineButton(HWND button, HDC dc) {
+    RECT rc{}; GetClientRect(button, &rc);
+    const LONG_PTR style = GetWindowLongPtrW(button, GWL_STYLE);
+    const UINT type = static_cast<UINT>(style & BS_TYPEMASK);
+    if (type == BS_GROUPBOX || type == BS_OWNERDRAW) return;
+    const int width = rc.right - rc.left, height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0) return;
+    const VrcThemePalette palette = VrcClassicGetThemePalette(VRC_THEME_VALENTINE);
+    HFONT buttonFont = reinterpret_cast<HFONT>(SendMessageW(button, WM_GETFONT, 0, 0));
+    if (!buttonFont) buttonFont = gFont ? static_cast<HFONT>(gFont) : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HGDIOBJ oldButtonFont = SelectObject(dc, buttonFont);
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    const bool enabled = IsWindowEnabled(button) != FALSE;
+    const bool pushed = (SendMessageW(button, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0;
+    POINT cursor{};
+    RECT buttonScreenRect{};
+    const bool hot = GetCursorPos(&cursor) && GetWindowRect(button, &buttonScreenRect) &&
+        PtInRect(&buttonScreenRect, cursor) != FALSE;
+    if (type == BS_CHECKBOX || type == BS_AUTOCHECKBOX || type == BS_3STATE || type == BS_AUTO3STATE ||
+        type == BS_RADIOBUTTON || type == BS_AUTORADIOBUTTON) {
+        const bool radio = type == BS_RADIOBUTTON || type == BS_AUTORADIOBUTTON;
+        const int box = std::min(15, height - 4);
+        const int top = (height - box) / 2;
+        Gdiplus::RectF mark(3.0f, static_cast<Gdiplus::REAL>(top), static_cast<Gdiplus::REAL>(box), static_cast<Gdiplus::REAL>(box));
+        Gdiplus::LinearGradientBrush fill(mark, Gdiplus::Color(255, 255, 255, 255),
+            Gdiplus::Color(255, 244, 217, 224), Gdiplus::LinearGradientModeVertical);
+        Gdiplus::Pen border(Gdiplus::Color(255, GetRValue(palette.border),
+            GetGValue(palette.border), GetBValue(palette.border)), 1.0f);
+        if (radio) { graphics.FillEllipse(&fill, mark); graphics.DrawEllipse(&border, mark); }
+        else { graphics.FillRectangle(&fill, mark); graphics.DrawRectangle(&border, mark.X, mark.Y, mark.Width, mark.Height); }
+        const LRESULT check = SendMessageW(button, BM_GETCHECK, 0, 0);
+        if (check == BST_CHECKED || check == BST_INDETERMINATE) {
+            Gdiplus::Pen tick(Gdiplus::Color(255, GetRValue(palette.headerText),
+                GetGValue(palette.headerText), GetBValue(palette.headerText)), 2.0f);
+            if (radio) {
+                Gdiplus::SolidBrush radioFill(Gdiplus::Color(255, GetRValue(palette.header),
+                    GetGValue(palette.header), GetBValue(palette.header)));
+                graphics.FillEllipse(&radioFill, mark.X + 4, mark.Y + 4, mark.Width - 8, mark.Height - 8);
+            } else {
+                graphics.DrawLine(&tick, mark.X + 3, mark.Y + 8, mark.X + 6, mark.Y + 11);
+                graphics.DrawLine(&tick, mark.X + 6, mark.Y + 11, mark.X + 12, mark.Y + 4);
+            }
+        }
+        wchar_t text[512]{}; GetWindowTextW(button, text, static_cast<int>(std::size(text)));
+        RECT textRect{box + 8, 0, width - 2, height};
+        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, enabled ? palette.text : palette.mutedText);
+        DrawTextW(dc, text, -1, &textRect, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+    } else {
+        drawValentineButtonFace(graphics,
+            Gdiplus::RectF(0.5f, 0.5f, static_cast<Gdiplus::REAL>(width - 1), static_cast<Gdiplus::REAL>(height - 1)),
+            hot, pushed, enabled);
+        wchar_t text[512]{}; GetWindowTextW(button, text, static_cast<int>(std::size(text)));
+        RECT textRect{4, 1, width - 4, height - 1};
+        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, enabled ? palette.text : palette.mutedText);
+        DrawTextW(dc, text, -1, &textRect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+    }
+    SelectObject(dc, oldButtonFont);
+}
+
+LRESULT CALLBACK ValentineButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ValentineButtonSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (gUiTheme != VRC_THEME_VALENTINE) return DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_NCPAINT) return 0;
+    if (msg == WM_NCACTIVATE) return 1;
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (dc) paintValentineButton(hwnd, dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT track{}; track.cbSize = sizeof(track);
+        track.dwFlags = TME_LEAVE; track.hwndTrack = hwnd; TrackMouseEvent(&track);
+        const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return result;
+    }
+    if (msg == WM_MOUSELEAVE || msg == WM_MOUSEHOVER || msg == WM_ENABLE || msg == WM_UPDATEUISTATE ||
+        msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED || msg == BM_SETCHECK || msg == BM_SETSTATE ||
+        msg == BM_SETSTYLE || msg == WM_SETTEXT || msg == WM_SETFOCUS || msg == WM_KILLFOCUS ||
+        msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) {
+        const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return result;
+    }
+    (void)refData;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+
+LRESULT CALLBACK ValentineGroupBoxSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ValentineGroupBoxSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (gUiTheme != VRC_THEME_VALENTINE) return DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_NCPAINT) return 0;
+    if (msg == WM_NCACTIVATE) return 1;
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+        HBRUSH bg = CreateSolidBrush(palette.window);
+        FillRect(dc, &rc, bg); DeleteObject(bg);
+        wchar_t label[256]{}; GetWindowTextW(hwnd, label, static_cast<int>(std::size(label)));
+        HFONT font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
+        if (!font) font = gFont ? static_cast<HFONT>(gFont) : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        HGDIOBJ oldFont = SelectObject(dc, font);
+        SIZE extent{}; GetTextExtentPoint32W(dc, label, lstrlenW(label), &extent);
+        const int labelW = (std::min)(static_cast<int>(rc.right) - 14, static_cast<int>(extent.cx) + 12);
+        RECT labelRect{10, 0, 10 + labelW, 18};
+        SetBkColor(dc, palette.window); SetTextColor(dc, palette.headerText);
+        ExtTextOutW(dc, 12, 1, ETO_OPAQUE, &labelRect, label, lstrlenW(label), nullptr);
+        HPEN pen = CreatePen(PS_SOLID, 1, palette.border);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+        RoundRect(dc, 1, 9, rc.right - 1, rc.bottom - 1, 8, 8);
+        SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(pen);
+        SelectObject(dc, oldFont);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_SETTEXT || msg == WM_SETFONT || msg == WM_ENABLE) {
+        const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return result;
+    }
+    (void)refData;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void applyButtonTheme(HWND button, bool enable) {
+    if (!button || !IsWindow(button)) return;
+    wchar_t className[32]{}; GetClassNameW(button, className, static_cast<int>(std::size(className)));
+    if (_wcsicmp(className, L"BUTTON") != 0) return;
+    const LONG_PTR style = GetWindowLongPtrW(button, GWL_STYLE);
+    const UINT type = static_cast<UINT>(style & BS_TYPEMASK);
+    if (type == BS_OWNERDRAW) return;
+    if (enable) {
+        SetWindowTheme(button, L"", L"");
+        if (type == BS_GROUPBOX) {
+            SetWindowSubclass(button, ValentineGroupBoxSubclassProc, kValentineButtonSubclassId, 0);
+        } else {
+            SetWindowSubclass(button, ValentineButtonSubclassProc, kValentineButtonSubclassId, 0);
+        }
+        InvalidateRect(button, nullptr, TRUE);
+    } else {
+        RemoveWindowSubclass(button, ValentineButtonSubclassProc, kValentineButtonSubclassId);
+        RemoveWindowSubclass(button, ValentineGroupBoxSubclassProc, kValentineButtonSubclassId);
+        SetWindowTheme(button, nullptr, nullptr);
+        InvalidateRect(button, nullptr, TRUE);
+    }
+}
+
+BOOL CALLBACK ApplyButtonThemeEnumProc(HWND child, LPARAM enable) {
+    applyButtonTheme(child, enable != 0);
+    return TRUE;
+}
+
+// Shared VALENTINE client background: the original pale-pink field and subdued watermark
+// from the 0.5.49 look. The watermark is anchored once at the lower-right, never tiled.
+void paintValentineClientBackground(HDC dc, const RECT& client) {
+    if (!dc) return;
+    const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+    HBRUSH base = gThemeWindowBrush ? gThemeWindowBrush : CreateSolidBrush(palette.window);
+    FillRect(dc, &client, base);
+    if (!gThemeWindowBrush) DeleteObject(base);
+    if (gUiTheme != VRC_THEME_VALENTINE || !gValentineWatermarkBitmap ||
+        client.right <= client.left || client.bottom <= client.top) return;
+    // Restore the subdued VALENTINE watermark artwork from the previous theme
+    // version. It is a single watermark anchored at the lower-right, not tiled.
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    Gdiplus::ImageAttributes attributes;
+    Gdiplus::ColorMatrix matrix{};
+    matrix.m[0][0] = 1.0f; matrix.m[1][1] = 1.0f; matrix.m[2][2] = 1.0f;
+    matrix.m[3][3] = 0.32f; matrix.m[4][4] = 1.0f;
+    attributes.SetColorMatrix(&matrix, Gdiplus::ColorMatrixFlagsDefault, Gdiplus::ColorAdjustTypeBitmap);
+    const int sourceW = static_cast<int>(gValentineWatermarkBitmap->GetWidth());
+    const int sourceH = static_cast<int>(gValentineWatermarkBitmap->GetHeight());
+    const int clientW = static_cast<int>(client.right - client.left);
+    const int clientH = static_cast<int>(client.bottom - client.top);
+    if (sourceW <= 0 || sourceH <= 0 || clientW <= 48 || clientH <= 48) return;
+    // Keep the watermark close to the proportions used by the original
+    // Valentine preview. It is intentionally decorative and modest in size;
+    // both bounds feed one scale factor so the bitmap is never stretched.
+    const double maxW = (std::min)(226.0, static_cast<double>(clientW) * 0.24);
+    const double maxH = (std::min)(208.0, static_cast<double>(clientH) * 0.36);
+    const double scale = (std::min)(maxW / sourceW, maxH / sourceH);
+    if (!(scale > 0.0)) return;
+    const int drawW = (std::max)(1, static_cast<int>(sourceW * scale + 0.5));
+    const int drawH = (std::max)(1, static_cast<int>(sourceH * scale + 0.5));
+    const int x = static_cast<int>(client.right) - drawW - 22;
+    const int y = static_cast<int>(client.bottom) - drawH - 40;
+    Gdiplus::Rect destination(x, y, drawW, drawH);
+    graphics.DrawImage(gValentineWatermarkBitmap.get(), destination,
+        0, 0, sourceW, sourceH, Gdiplus::UnitPixel, &attributes);
+}
+
+constexpr UINT_PTR kValentineWindowSubclassId = 0x56435732;
+constexpr wchar_t kValentineWindowStateProperty[] = L"VRCClassic.ValentineWindowState.051";
+constexpr wchar_t kValentineControlThemeProperty[] = L"VRCClassic.ValentineControlTheme.051";
+struct ValentineWindowThemeState {
+    LONG_PTR originalStyle = 0;
+    int hotButton = 0;
+};
+
+void paintValentineSecondaryNonClient(HWND hwnd, const ValentineWindowThemeState* state) {
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return;
+    const int width = wr.right - wr.left;
+    const int height = wr.bottom - wr.top;
+    if (width <= 0 || height <= 0) return;
+    const int bx = valentineFrameBorderX();
+    const int by = valentineFrameBorderY();
+    HDC dc = GetWindowDC(hwnd);
+    if (!dc) return;
+    RECT caption{bx, by, width - bx, by + kValentineCaptionHeight};
+    HBRUSH base = CreateSolidBrush(VrcClassicGetThemePalette(VRC_THEME_VALENTINE).header);
+    FillRect(dc, &caption, base);
+    DeleteObject(base);
+    {
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        drawValentineHeaderTexture(graphics, bx, by, width - bx * 2, kValentineCaptionHeight);
+        const LONG_PTR style = state ? state->originalStyle : GetWindowLongPtrW(hwnd, GWL_STYLE);
+        const int buttonW = 38, buttonH = 20, gap = 3;
+        int right = width - bx - 7;
+        RECT closeRect{}, maxRect{}, minRect{};
+        const bool hasClose = (style & WS_SYSMENU) != 0;
+        const bool hasMax = (style & WS_MAXIMIZEBOX) != 0;
+        const bool hasMin = (style & WS_MINIMIZEBOX) != 0;
+        if (hasClose) { closeRect = RECT{right - buttonW, by + 5, right, by + 5 + buttonH}; right = closeRect.left - gap; }
+        if (hasMax) { maxRect = RECT{right - buttonW, by + 5, right, by + 5 + buttonH}; right = maxRect.left - gap; }
+        if (hasMin) { minRect = RECT{right - buttonW, by + 5, right, by + 5 + buttonH}; right = minRect.left - gap; }
+        if (hasMin) drawValentineCaptionButton(graphics, minRect, 0, state && state->hotButton == 1, false);
+        if (hasMax) drawValentineCaptionButton(graphics, maxRect, 1, state && state->hotButton == 2, IsZoomed(hwnd) != FALSE);
+        if (hasClose) drawValentineCaptionButton(graphics, closeRect, 2, state && state->hotButton == 3, false);
+        HICON icon = reinterpret_cast<HICON>(SendMessageW(hwnd, WM_GETICON, ICON_SMALL, 0));
+        if (!icon) icon = reinterpret_cast<HICON>(SendMessageW(hwnd, WM_GETICON, ICON_BIG, 0));
+        if (!icon) icon = gAppIconSmall;
+        if (icon) DrawIconEx(dc, bx + 8, by + 8, icon, 16, 16, 0, nullptr, DI_NORMAL);
+        wchar_t title[256]{}; GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+        RECT titleRect{bx + (icon ? 32 : 12), by + 1, right - 3, by + kValentineCaptionHeight - 1};
+        HFONT font = gFont ? static_cast<HFONT>(gFont) : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        HGDIOBJ oldFont = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, VrcClassicGetThemePalette(VRC_THEME_VALENTINE).headerText);
+        DrawTextW(dc, title, -1, &titleRect, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+        SelectObject(dc, oldFont);
+    }
+    HPEN pen = CreatePen(PS_SOLID, 1, VrcClassicGetThemePalette(VRC_THEME_VALENTINE).border);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    Rectangle(dc, 0, 0, width, height);
+    SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(pen);
+    ReleaseDC(hwnd, dc);
+}
+
+LRESULT CALLBACK ValentineSecondaryWindowSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    auto* state = reinterpret_cast<ValentineWindowThemeState*>(refData);
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ValentineSecondaryWindowSubclassProc, subclassId);
+        RemovePropW(hwnd, kValentineWindowStateProperty);
+        delete state;
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (gUiTheme != VRC_THEME_VALENTINE) return DefSubclassProc(hwnd, msg, wp, lp);
+    switch (msg) {
+    case WM_PARENTNOTIFY:
+        if (LOWORD(wp) == WM_CREATE) {
+            HWND child = reinterpret_cast<HWND>(lp);
+            if (child && IsWindow(child)) applyOneControlTheme(child, true);
+        }
+        break;
+    case WM_ERASEBKGND: {
+        HDC dc = reinterpret_cast<HDC>(wp);
+        RECT client{}; GetClientRect(hwnd, &client);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(VRC_THEME_VALENTINE);
+        HBRUSH brush = gThemeWindowBrush ? gThemeWindowBrush : CreateSolidBrush(palette.window);
+        if (brush) FillRect(dc, &client, brush);
+        if (!gThemeWindowBrush && brush) DeleteObject(brush);
+        return 1;
+    }
+    case WM_CTLCOLORMSGBOX:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSCROLLBAR: {
+        HDC dc = reinterpret_cast<HDC>(wp);
+        HWND control = reinterpret_cast<HWND>(lp);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(VRC_THEME_VALENTINE);
+        const bool scrollbar = msg == WM_CTLCOLORSCROLLBAR;
+        const bool content = msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX;
+        const bool enabled = !control || IsWindowEnabled(control);
+        SetTextColor(dc, enabled ? palette.text : palette.disabledText);
+        SetBkColor(dc, scrollbar ? palette.surfaceAlt : (content ? palette.surface : palette.window));
+        // Opaque text backgrounds avoid stale glyph backing pixels on systems
+        // without DWM composition (notably older Windows / classic themes).
+        SetBkMode(dc, OPAQUE);
+        HBRUSH brush = (content || scrollbar) ? gThemeSurfaceBrush : gThemeWindowBrush;
+        return reinterpret_cast<LRESULT>(brush ? brush : GetSysColorBrush(COLOR_BTNFACE));
+    }
+    case WM_NCCALCSIZE: {
+        const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        RECT* client = wp ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0]
+                          : reinterpret_cast<RECT*>(lp);
+        if (client) client->top += kValentineCaptionHeight;
+        return result;
+    }
+    case WM_NCPAINT:
+        DefSubclassProc(hwnd, msg, wp, lp);
+        paintValentineSecondaryNonClient(hwnd, state);
+        return 0;
+    case WM_NCACTIVATE: {
+        const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        paintValentineSecondaryNonClient(hwnd, state);
+        return result;
+    }
+    case WM_NCHITTEST: {
+        RECT wr{}; if (!GetWindowRect(hwnd, &wr)) return HTCLIENT;
+        const int bx = valentineFrameBorderX(), by = valentineFrameBorderY();
+        const int x = GET_X_LPARAM(lp) - wr.left, y = GET_Y_LPARAM(lp) - wr.top;
+        const int width = wr.right - wr.left, height = wr.bottom - wr.top;
+        const LONG_PTR style = state ? state->originalStyle : GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_THICKFRAME) && !IsZoomed(hwnd)) {
+            if (x < bx && y < by) return HTTOPLEFT;
+            if (x >= width - bx && y < by) return HTTOPRIGHT;
+            if (x < bx && y >= height - by) return HTBOTTOMLEFT;
+            if (x >= width - bx && y >= height - by) return HTBOTTOMRIGHT;
+            if (x < bx) return HTLEFT;
+            if (x >= width - bx) return HTRIGHT;
+            if (y < by) return HTTOP;
+            if (y >= height - by) return HTBOTTOM;
+        }
+        if (y >= by && y < by + kValentineCaptionHeight) {
+            const LONG_PTR style = state ? state->originalStyle : GetWindowLongPtrW(hwnd, GWL_STYLE);
+            int right = width - bx - 7;
+            if (style & WS_SYSMENU) { if (x >= right - 38) return HTCLOSE; right -= 41; }
+            if (style & WS_MAXIMIZEBOX) { if (x >= right - 38) return HTMAXBUTTON; right -= 41; }
+            if (style & WS_MINIMIZEBOX) { if (x >= right - 38) return HTMINBUTTON; }
+            return HTCAPTION;
+        }
+        break;
+    }
+    case WM_NCMOUSEMOVE: {
+        const int hot = wp == HTMINBUTTON ? 1 : wp == HTMAXBUTTON ? 2 : wp == HTCLOSE ? 3 : 0;
+        if (state && hot != state->hotButton) {
+            state->hotButton = hot;
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+        }
+        TRACKMOUSEEVENT track{}; track.cbSize = sizeof(track);
+        track.dwFlags = TME_LEAVE | TME_NONCLIENT; track.hwndTrack = hwnd; TrackMouseEvent(&track);
+        return 0;
+    }
+    case WM_NCMOUSELEAVE:
+        if (state) state->hotButton = 0;
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+        return 0;
+    case WM_NCLBUTTONDOWN:
+        if (wp == HTCLOSE) { SendMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
+        if (wp == HTMINBUTTON) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+        if (wp == HTMAXBUTTON) { SendMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0); return 0; }
+        break;
+    case WM_SIZE:
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK ValentineTabSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ValentineTabSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (gUiTheme != VRC_THEME_VALENTINE) return DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps);
+        RECT client{}; GetClientRect(hwnd, &client);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+        HBRUSH base = CreateSolidBrush(palette.surface);
+        FillRect(dc, &client, base); DeleteObject(base);
+        HFONT font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
+        if (!font) font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        HGDIOBJ oldFont = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        const int selected = TabCtrl_GetCurSel(hwnd);
+        const int count = TabCtrl_GetItemCount(hwnd);
+        for (int i = 0; i < count; ++i) {
+            RECT tab{};
+            if (!TabCtrl_GetItemRect(hwnd, i, &tab)) continue;
+            const bool active = i == selected;
+            InflateRect(&tab, -1, -1);
+            HBRUSH tabBrush = CreateSolidBrush(active ? palette.surface : palette.surfaceAlt);
+            HPEN tabPen = CreatePen(PS_SOLID, 1, palette.border);
+            HGDIOBJ oldBrush = SelectObject(dc, tabBrush);
+            HGDIOBJ oldPen = SelectObject(dc, tabPen);
+            RoundRect(dc, tab.left, tab.top, tab.right, tab.bottom, 7, 7);
+            SelectObject(dc, oldBrush); SelectObject(dc, oldPen);
+            DeleteObject(tabBrush); DeleteObject(tabPen);
+            wchar_t label[256]{};
+            TCITEMW item{}; item.mask = TCIF_TEXT; item.pszText = label; item.cchTextMax = static_cast<int>(std::size(label));
+            TabCtrl_GetItem(hwnd, i, &item);
+            SetTextColor(dc, active ? palette.headerText : palette.mutedText);
+            RECT text = tab; InflateRect(&text, -5, -1);
+            DrawTextW(dc, label, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        HPEN basePen = CreatePen(PS_SOLID, 1, palette.border);
+        HGDIOBJ oldPen = SelectObject(dc, basePen);
+        MoveToEx(dc, client.left, client.bottom - 1, nullptr);
+        LineTo(dc, client.right, client.bottom - 1);
+        SelectObject(dc, oldPen); DeleteObject(basePen);
+        SelectObject(dc, oldFont);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_SETFONT || msg == TCM_INSERTITEMW || msg == TCM_DELETEITEM ||
+        msg == TCM_DELETEALLITEMS || msg == TCM_SETITEMW || msg == TCM_SETCURSEL ||
+        msg == WM_SIZE || msg == WM_ENABLE) {
+        const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return result;
+    }
+    (void)refData;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK ValentineEdgeSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ValentineEdgeSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (gUiTheme != VRC_THEME_VALENTINE) return DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_NCPAINT) {
+        // Suppress the native gray/black sunken edge and replace it with one
+        // clean Valentine border. This also covers WS_EX_STATICEDGE panels.
+        HDC dc = GetWindowDC(hwnd);
+        if (dc) {
+            RECT wr{}; GetWindowRect(hwnd, &wr);
+            const int width = wr.right - wr.left, height = wr.bottom - wr.top;
+            RECT frame{0, 0, width, height};
+            const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+            HBRUSH border = CreateSolidBrush(palette.border);
+            if (border && width > 0 && height > 0) FrameRect(dc, &frame, border);
+            if (border) DeleteObject(border);
+            ReleaseDC(hwnd, dc);
+        }
+        (void)wp; (void)lp; (void)refData;
+        return 0;
+    }
+    (void)refData;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK ValentineFrameSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ValentineFrameSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (gUiTheme != VRC_THEME_VALENTINE) return DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+        HBRUSH face = CreateSolidBrush(palette.window);
+        FillRect(dc, &rc, face); DeleteObject(face);
+        HPEN edge = CreatePen(PS_SOLID, 1, palette.border);
+        HGDIOBJ oldPen = SelectObject(dc, edge);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+        const UINT staticType = static_cast<UINT>(GetWindowLongPtrW(hwnd, GWL_STYLE) & SS_TYPEMASK);
+        if (staticType == SS_ETCHEDHORZ) {
+            const int y = (rc.top + rc.bottom) / 2;
+            MoveToEx(dc, rc.left, y, nullptr); LineTo(dc, rc.right, y);
+        } else if (staticType == SS_ETCHEDVERT) {
+            const int x = (rc.left + rc.right) / 2;
+            MoveToEx(dc, x, rc.top, nullptr); LineTo(dc, x, rc.bottom);
+        } else {
+            RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+        }
+        SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(edge);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_SIZE || msg == WM_ENABLE) InvalidateRect(hwnd, nullptr, TRUE);
+    (void)wp; (void)lp; (void)refData;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+constexpr UINT_PTR kValentineHeaderSubclassId = kValentineButtonSubclassId + 3;
+
+LRESULT CALLBACK ValentineHeaderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ValentineHeaderSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (gUiTheme != VRC_THEME_VALENTINE) return DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (!dc) return 0;
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+        HBRUSH background = CreateSolidBrush(palette.surfaceAlt);
+        FillRect(dc, &client, background);
+        DeleteObject(background);
+
+        HFONT font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
+        if (!font) font = gFont ? static_cast<HFONT>(gFont) : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        HGDIOBJ oldFont = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        const int count = Header_GetItemCount(hwnd);
+        for (int i = 0; i < count; ++i) {
+            RECT itemRect{};
+            if (!Header_GetItemRect(hwnd, i, &itemRect)) continue;
+            HDITEMW item{};
+            wchar_t label[256]{};
+            item.mask = HDI_TEXT | HDI_FORMAT;
+            item.pszText = label;
+            item.cchTextMax = static_cast<int>(std::size(label));
+            Header_GetItem(hwnd, i, &item);
+
+            HBRUSH itemBrush = CreateSolidBrush(palette.surfaceAlt);
+            FillRect(dc, &itemRect, itemBrush);
+            DeleteObject(itemBrush);
+
+            RECT textRect = itemRect;
+            InflateRect(&textRect, -7, -1);
+            UINT flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+            if (item.fmt & HDF_RIGHT) flags |= DT_RIGHT;
+            else if (item.fmt & HDF_CENTER) flags |= DT_CENTER;
+            else flags |= DT_LEFT;
+            SetTextColor(dc, palette.headerText);
+            DrawTextW(dc, label, -1, &textRect, flags);
+
+            // Preserve the familiar sort cue without relying on theme-specific
+            // header messages which are not part of the Win32 header API.
+            if (item.fmt & (HDF_SORTUP | HDF_SORTDOWN)) {
+                const int cx = itemRect.right - 12;
+                const int cy = (itemRect.top + itemRect.bottom) / 2;
+                POINT arrow[3]{};
+                if (item.fmt & HDF_SORTUP) {
+                    arrow[0] = POINT{cx - 4, cy + 2};
+                    arrow[1] = POINT{cx + 4, cy + 2};
+                    arrow[2] = POINT{cx, cy - 3};
+                } else {
+                    arrow[0] = POINT{cx - 4, cy - 2};
+                    arrow[1] = POINT{cx + 4, cy - 2};
+                    arrow[2] = POINT{cx, cy + 3};
+                }
+                HBRUSH arrowBrush = CreateSolidBrush(palette.mutedText);
+                HGDIOBJ oldBrush = SelectObject(dc, arrowBrush);
+                HPEN arrowPen = CreatePen(PS_SOLID, 1, palette.mutedText);
+                HGDIOBJ oldPen = SelectObject(dc, arrowPen);
+                Polygon(dc, arrow, 3);
+                SelectObject(dc, oldPen);
+                SelectObject(dc, oldBrush);
+                DeleteObject(arrowPen);
+                DeleteObject(arrowBrush);
+            }
+
+            if (i < count - 1) {
+                HPEN divider = CreatePen(PS_SOLID, 1, palette.border);
+                HGDIOBJ oldPen = SelectObject(dc, divider);
+                MoveToEx(dc, itemRect.right - 1, itemRect.top + 4, nullptr);
+                LineTo(dc, itemRect.right - 1, itemRect.bottom - 4);
+                SelectObject(dc, oldPen);
+                DeleteObject(divider);
+            }
+        }
+        SelectObject(dc, oldFont);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_SIZE || msg == WM_SETFONT || msg == HDM_SETITEMW ||
+        msg == HDM_INSERTITEMW || msg == HDM_DELETEITEM || msg == WM_ENABLE) {
+        const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return result;
+    }
+    if (msg == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT track{};
+        track.cbSize = sizeof(track);
+        track.dwFlags = TME_LEAVE;
+        track.hwndTrack = hwnd;
+        TrackMouseEvent(&track);
+    } else if (msg == WM_MOUSELEAVE) {
+        InvalidateRect(hwnd, nullptr, TRUE);
+    }
+    (void)refData;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+constexpr UINT_PTR kValentineScrollFrameSubclassId = kValentineButtonSubclassId + 4;
+constexpr UINT_PTR kValentineScrollControlSubclassId = kValentineButtonSubclassId + 5;
+
+void drawValentineScrollArrow(HDC dc, const RECT& bounds, bool vertical, bool reverse,
+    COLORREF color) {
+    if (!dc || bounds.right - bounds.left < 5 || bounds.bottom - bounds.top < 5) return;
+    const int cx = (bounds.left + bounds.right) / 2;
+    const int cy = (bounds.top + bounds.bottom) / 2;
+    // RECT coordinates are LONG; convert dimensions explicitly before using
+    // std::min so MSVC does not have to deduce one template type from LONG/int.
+    const int width = static_cast<int>(bounds.right - bounds.left);
+    const int height = static_cast<int>(bounds.bottom - bounds.top);
+    const int half = (std::min)(4, (std::min)(width, height) / 4);
+    POINT points[3]{};
+    if (vertical) {
+        const bool up = !reverse;
+        points[0] = POINT{cx - half, cy + (up ? half / 2 : -half / 2)};
+        points[1] = POINT{cx + half, cy + (up ? half / 2 : -half / 2)};
+        points[2] = POINT{cx, cy + (up ? -half : half)};
+    } else {
+        const bool left = !reverse;
+        points[0] = POINT{cx + (left ? half / 2 : -half / 2), cy - half};
+        points[1] = POINT{cx + (left ? half / 2 : -half / 2), cy + half};
+        points[2] = POINT{cx + (left ? -half : half), cy};
+    }
+    HBRUSH brush = CreateSolidBrush(color);
+    if (!brush) return;
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    Polygon(dc, points, 3);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(brush);
+}
+
+void drawValentineScrollThumb(HDC dc, RECT thumb, bool vertical, const VrcThemePalette& palette) {
+    if (!dc || thumb.right - thumb.left < 3 || thumb.bottom - thumb.top < 3) return;
+    InflateRect(&thumb, vertical ? -3 : -2, vertical ? -2 : -3);
+    if (thumb.right <= thumb.left || thumb.bottom <= thumb.top) return;
+    HBRUSH brush = CreateSolidBrush(palette.header);
+    HPEN pen = CreatePen(PS_SOLID, 1, palette.border);
+    if (!brush || !pen) {
+        if (brush) DeleteObject(brush);
+        if (pen) DeleteObject(pen);
+        return;
+    }
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    RoundRect(dc, thumb.left, thumb.top, thumb.right, thumb.bottom, 7, 7);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+void paintValentineNonClientScrollBar(HWND hwnd, LONG objectId, bool vertical, HDC dc,
+    const RECT& windowRect, const VrcThemePalette& palette) {
+    SCROLLBARINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetScrollBarInfo(hwnd, objectId, &info)) return;
+    // SCROLLBARINFO reports six parts (two arrows, page regions, thumb and
+    // remaining track). The first arrow can be invisible while the bar itself
+    // is still visible, so suppress drawing only when every part is invisible.
+    constexpr DWORD kScrollPartInvisible = 0x00008000u; // STATE_SYSTEM_INVISIBLE
+    bool allPartsInvisible = true;
+    for (size_t i = 0; i < std::size(info.rgstate); ++i) {
+        if ((info.rgstate[i] & kScrollPartInvisible) == 0) {
+            allPartsInvisible = false;
+            break;
+        }
+    }
+    if (allPartsInvisible) return;
+    RECT bar = info.rcScrollBar;
+    if (bar.right <= bar.left || bar.bottom <= bar.top) return;
+    OffsetRect(&bar, -windowRect.left, -windowRect.top);
+    HBRUSH trackBrush = CreateSolidBrush(palette.surfaceAlt);
+    HBRUSH faceBrush = CreateSolidBrush(palette.surface);
+    if (trackBrush) FillRect(dc, &bar, trackBrush);
+
+    RECT track = bar;
+    const int button = (std::max)(0, info.dxyLineButton);
+    if (vertical) { track.top += button; track.bottom -= button; }
+    else { track.left += button; track.right -= button; }
+    if (faceBrush && track.right > track.left && track.bottom > track.top)
+        FillRect(dc, &track, faceBrush);
+
+    RECT thumb{};
+    if (vertical) {
+        thumb.left = bar.left; thumb.right = bar.right;
+        thumb.top = info.xyThumbTop - windowRect.top;
+        thumb.bottom = info.xyThumbBottom - windowRect.top;
+    } else {
+        thumb.top = bar.top; thumb.bottom = bar.bottom;
+        thumb.left = info.xyThumbTop - windowRect.left;
+        thumb.right = info.xyThumbBottom - windowRect.left;
+    }
+    if (thumb.top < track.top) thumb.top = track.top;
+    if (thumb.left < track.left) thumb.left = track.left;
+    if (thumb.bottom > track.bottom) thumb.bottom = track.bottom;
+    if (thumb.right > track.right) thumb.right = track.right;
+    if (thumb.right > thumb.left && thumb.bottom > thumb.top)
+        drawValentineScrollThumb(dc, thumb, vertical, palette);
+
+    // Older/classic scrollbars expose line-button rectangles. Paint them only
+    // when the OS reports a non-zero button extent.
+    if (button > 0) {
+        RECT first = bar, last = bar;
+        if (vertical) { first.bottom = (std::min)(bar.bottom, bar.top + button); last.top = (std::max)(bar.top, bar.bottom - button); }
+        else { first.right = (std::min)(bar.right, bar.left + button); last.left = (std::max)(bar.left, bar.right - button); }
+        HBRUSH buttonBrush = CreateSolidBrush(palette.surfaceAlt);
+        if (buttonBrush) { FillRect(dc, &first, buttonBrush); FillRect(dc, &last, buttonBrush); DeleteObject(buttonBrush); }
+        drawValentineScrollArrow(dc, first, vertical, false, palette.mutedText);
+        drawValentineScrollArrow(dc, last, vertical, true, palette.mutedText);
+    }
+    HPEN edge = CreatePen(PS_SOLID, 1, palette.border);
+    if (edge) {
+        HGDIOBJ oldPen = SelectObject(dc, edge);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+        Rectangle(dc, bar.left, bar.top, bar.right, bar.bottom);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(edge);
+    }
+    if (trackBrush) DeleteObject(trackBrush);
+    if (faceBrush) DeleteObject(faceBrush);
+}
+
+void paintValentineNonClientScrollBars(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || gUiTheme != VRC_THEME_VALENTINE) return;
+    RECT windowRect{};
+    if (!GetWindowRect(hwnd, &windowRect)) return;
+    HDC dc = GetWindowDC(hwnd);
+    if (!dc) return;
+    const VrcThemePalette palette = VrcClassicGetThemePalette(VRC_THEME_VALENTINE);
+    // Query both objects even when WS_VSCROLL/WS_HSCROLL are not present in
+    // the current style snapshot. Common controls can create/destroy their
+    // scroll regions dynamically as content and layout change.
+    paintValentineNonClientScrollBar(hwnd, OBJID_VSCROLL, true, dc, windowRect, palette);
+    paintValentineNonClientScrollBar(hwnd, OBJID_HSCROLL, false, dc, windowRect, palette);
+    ReleaseDC(hwnd, dc);
+}
+
+void paintValentineScrollBarControl(HWND hwnd, HDC dc) {
+    if (!hwnd || !dc) return;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const bool vertical = (GetWindowLongPtrW(hwnd, GWL_STYLE) & SBS_VERT) != 0;
+    const int axisLength = vertical ? client.bottom - client.top : client.right - client.left;
+    const int crossLength = vertical ? client.right - client.left : client.bottom - client.top;
+    if (axisLength <= 0 || crossLength <= 0) return;
+    const VrcThemePalette palette = VrcClassicGetThemePalette(VRC_THEME_VALENTINE);
+    HBRUSH trackBrush = CreateSolidBrush(palette.surfaceAlt);
+    if (trackBrush) { FillRect(dc, &client, trackBrush); DeleteObject(trackBrush); }
+
+    SCROLLINFO info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SIF_ALL;
+    GetScrollInfo(hwnd, SB_CTL, &info);
+    const int buttonSize = (std::min)(axisLength / 2,
+        vertical ? GetSystemMetrics(SM_CYVSCROLL) : GetSystemMetrics(SM_CXHSCROLL));
+    const int trackStart = buttonSize;
+    const int trackEnd = axisLength - buttonSize;
+    const int trackLength = (std::max)(0, trackEnd - trackStart);
+    RECT thumb = client;
+    int thumbStart = trackStart, thumbEnd = trackEnd;
+    const int range = (std::max)(1, info.nMax - info.nMin + 1);
+    const int page = (std::max)(1, static_cast<int>(info.nPage));
+    if (trackLength > 0) {
+        const int thumbLength = (std::min)(trackLength,
+            (std::max)(12, static_cast<int>((static_cast<long long>(trackLength) * page) / range)));
+        const int moveRange = (std::max)(1, range - page);
+        const int available = (std::max)(0, trackLength - thumbLength);
+        const int currentPos = GetCapture() == hwnd ? info.nTrackPos : info.nPos;
+        const int position = (std::max)(0, (std::min)(moveRange, currentPos - info.nMin));
+        thumbStart = trackStart + (available * position) / moveRange;
+        thumbEnd = thumbStart + thumbLength;
+    }
+    if (vertical) { thumb.top = thumbStart; thumb.bottom = thumbEnd; }
+    else { thumb.left = thumbStart; thumb.right = thumbEnd; }
+    HBRUSH faceBrush = CreateSolidBrush(palette.surface);
+    RECT track = client;
+    if (vertical) { track.top = trackStart; track.bottom = trackEnd; }
+    else { track.left = trackStart; track.right = trackEnd; }
+    if (faceBrush) { FillRect(dc, &track, faceBrush); DeleteObject(faceBrush); }
+    drawValentineScrollThumb(dc, thumb, vertical, palette);
+    if (buttonSize > 0) {
+        RECT first = client, last = client;
+        if (vertical) { first.bottom = buttonSize; last.top = axisLength - buttonSize; }
+        else { first.right = buttonSize; last.left = axisLength - buttonSize; }
+        HBRUSH buttonBrush = CreateSolidBrush(palette.surfaceAlt);
+        if (buttonBrush) { FillRect(dc, &first, buttonBrush); FillRect(dc, &last, buttonBrush); DeleteObject(buttonBrush); }
+        drawValentineScrollArrow(dc, first, vertical, false, palette.mutedText);
+        drawValentineScrollArrow(dc, last, vertical, true, palette.mutedText);
+    }
+    HPEN edge = CreatePen(PS_SOLID, 1, palette.border);
+    if (edge) {
+        HGDIOBJ oldPen = SelectObject(dc, edge);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+        Rectangle(dc, client.left, client.top, client.right, client.bottom);
+        SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(edge);
+    }
+}
+
+LRESULT CALLBACK ValentineScrollFrameSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ValentineScrollFrameSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (gUiTheme != VRC_THEME_VALENTINE) return DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_NCPAINT || msg == WM_NCACTIVATE) {
+        const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        paintValentineNonClientScrollBars(hwnd);
+        return result;
+    }
+    const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_SIZE || msg == WM_WINDOWPOSCHANGED || msg == WM_STYLECHANGED ||
+        msg == WM_VSCROLL || msg == WM_HSCROLL || msg == WM_MOUSEWHEEL ||
+        msg == WM_MOUSEHWHEEL || msg == WM_KEYUP || msg == WM_ENABLE || msg == WM_THEMECHANGED) {
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
+    }
+    (void)refData;
+    return result;
+}
+
+LRESULT CALLBACK ValentineScrollBarControlSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ValentineScrollBarControlSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (gUiTheme != VRC_THEME_VALENTINE) return DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (dc) paintValentineScrollBarControl(hwnd, dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+    // Standard Win32 scroll-bar control messages. Extended ranges are applied
+    // through SBM_SETSCROLLINFO / SetScrollInfo.
+    if (msg == WM_SIZE || msg == WM_ENABLE || msg == SBM_SETPOS || msg == SBM_SETRANGE ||
+        msg == SBM_SETRANGEREDRAW || msg == SBM_SETSCROLLINFO || msg == WM_THEMECHANGED)
+        InvalidateRect(hwnd, nullptr, TRUE);
+    (void)refData;
+    return result;
+}
+
+void applyOneControlTheme(HWND child, bool enable) {
+    if (!child || !IsWindow(child)) return;
+    const bool wasThemed = GetPropW(child, kValentineControlThemeProperty) != nullptr;
+    if (enable && wasThemed) return;
+    if (!enable && !wasThemed) return;
+    SetWindowTheme(child, enable ? L"" : nullptr, enable ? L"" : nullptr);
+    if (enable && gFont) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(gFont), TRUE);
+    applyButtonTheme(child, enable);
+    wchar_t cls[64]{}; GetClassNameW(child, cls, static_cast<int>(std::size(cls)));
+    const VrcThemePalette p = VrcClassicGetThemePalette(enable ? VRC_THEME_VALENTINE : VRC_THEME_CLASSIC);
+    const LONG_PTR style = GetWindowLongPtrW(child, GWL_STYLE);
+    const LONG_PTR exStyle = GetWindowLongPtrW(child, GWL_EXSTYLE);
+    const UINT staticType = static_cast<UINT>(style & SS_TYPEMASK);
+    const bool isScrollBarControl = _wcsicmp(cls, L"SCROLLBAR") == 0;
+    const bool isScrollableHost = _wcsicmp(cls, WC_LISTVIEWW) == 0 ||
+        _wcsicmp(cls, WC_TREEVIEWW) == 0 || _wcsicmp(cls, L"EDIT") == 0 ||
+        _wcsicmp(cls, L"RICHEDIT20W") == 0 || _wcsicmp(cls, L"RICHEDIT50W") == 0;
+    const bool hasNonClientScrollBars = (style & (WS_VSCROLL | WS_HSCROLL)) != 0 || isScrollableHost;
+    if (enable && isScrollBarControl)
+        SetWindowSubclass(child, ValentineScrollBarControlSubclassProc, kValentineScrollControlSubclassId, 0);
+    else
+        RemoveWindowSubclass(child, ValentineScrollBarControlSubclassProc, kValentineScrollControlSubclassId);
+    if (enable && !isScrollBarControl && hasNonClientScrollBars)
+        SetWindowSubclass(child, ValentineScrollFrameSubclassProc, kValentineScrollFrameSubclassId, 0);
+    else
+        RemoveWindowSubclass(child, ValentineScrollFrameSubclassProc, kValentineScrollFrameSubclassId);
+    const bool etchedFrame = _wcsicmp(cls, L"STATIC") == 0 &&
+        (staticType == SS_ETCHEDFRAME || staticType == SS_ETCHEDHORZ || staticType == SS_ETCHEDVERT);
+    if (enable && (exStyle & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE)))
+        SetWindowSubclass(child, ValentineEdgeSubclassProc, kValentineButtonSubclassId + 1, 0);
+    else
+        RemoveWindowSubclass(child, ValentineEdgeSubclassProc, kValentineButtonSubclassId + 1);
+    if (etchedFrame) {
+        if (enable) SetWindowSubclass(child, ValentineFrameSubclassProc, kValentineButtonSubclassId + 2, 0);
+        else RemoveWindowSubclass(child, ValentineFrameSubclassProc, kValentineButtonSubclassId + 2);
+    }
+    if (_wcsicmp(cls, WC_TREEVIEWW) == 0) {
+        TreeView_SetBkColor(child, p.surface); TreeView_SetTextColor(child, p.text);
+    } else if (_wcsicmp(cls, WC_LISTVIEWW) == 0) {
+        ListView_SetBkColor(child, p.surface); ListView_SetTextBkColor(child, p.surface); ListView_SetTextColor(child, p.text);
+    } else if (_wcsicmp(cls, WC_TABCONTROLW) == 0) {
+        // Tab background and tab faces are painted by ValentineTabSubclassProc;
+        // the tab control background is entirely handled by this custom painter.
+        if (enable) SetWindowSubclass(child, ValentineTabSubclassProc, kValentineButtonSubclassId, 0);
+        else RemoveWindowSubclass(child, ValentineTabSubclassProc, kValentineButtonSubclassId);
+    } else if (_wcsicmp(cls, STATUSCLASSNAMEW) == 0) {
+        SendMessageW(child, SB_SETBKCOLOR, 0, enable ? p.window : GetSysColor(COLOR_BTNFACE));
+    } else if (_wcsicmp(cls, PROGRESS_CLASSW) == 0) {
+        SendMessageW(child, PBM_SETBKCOLOR, 0, enable ? p.surfaceAlt : GetSysColor(COLOR_BTNFACE));
+        SendMessageW(child, PBM_SETBARCOLOR, 0, enable ? p.header : GetSysColor(COLOR_HIGHLIGHT));
+    } else if (_wcsicmp(cls, WC_HEADERW) == 0) {
+        if (enable) SetWindowSubclass(child, ValentineHeaderSubclassProc, kValentineHeaderSubclassId, 0);
+        else RemoveWindowSubclass(child, ValentineHeaderSubclassProc, kValentineHeaderSubclassId);
+    }
+    if (enable) SetPropW(child, kValentineControlThemeProperty, reinterpret_cast<HANDLE>(1));
+    else RemovePropW(child, kValentineControlThemeProperty);
+    InvalidateRect(child, nullptr, TRUE);
+    RedrawWindow(child, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+}
+
+BOOL CALLBACK ApplyChildThemeEnumProc(HWND child, LPARAM enable) {
+    applyOneControlTheme(child, enable != 0);
+    return TRUE;
+}
+
+void applyThemeToControlsInternal(HWND root, int themeId) {
+    if (!root || !IsWindow(root)) return;
+    EnumChildWindows(root, ApplyChildThemeEnumProc, themeId == VRC_THEME_VALENTINE ? TRUE : FALSE);
+}
+
+void applySecondaryWindowTheme(HWND hwnd, bool enable) {
+    if (!hwnd || !IsWindow(hwnd) || hwnd == gMain) return;
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if (style & WS_CHILD) return;
+    if (!(style & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) &&
+        !GetPropW(hwnd, kValentineWindowStateProperty)) return;
+    DWORD ownerPid = 0; GetWindowThreadProcessId(hwnd, &ownerPid);
+    if (ownerPid != GetCurrentProcessId()) return;
+    wchar_t cls[64]{}; GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    if (_wcsicmp(cls, L"tooltips_class32") == 0 ||
+        _wcsicmp(cls, L"VRCClassicProfileImagePreview") == 0 ||
+        _wcsicmp(cls, L"#32768") == 0) return;
+    auto* state = reinterpret_cast<ValentineWindowThemeState*>(GetPropW(hwnd, kValentineWindowStateProperty));
+    if (enable) {
+        if (state) {
+            // The activation hook and the 1000 ms fallback can both encounter
+            // an already-themed window. Never toggle visibility or reapply its
+            // frame styles; only discover child controls created afterwards.
+            applyThemeToControlsInternal(hwnd, VRC_THEME_VALENTINE);
+            return;
+        }
+
+        // Install the marker/subclass before changing the non-client frame.
+        state = new (std::nothrow) ValentineWindowThemeState();
+        if (!state) return;
+        state->originalStyle = style;
+        if (!SetPropW(hwnd, kValentineWindowStateProperty, state)) { delete state; return; }
+        if (!SetWindowSubclass(hwnd, ValentineSecondaryWindowSubclassProc, kValentineWindowSubclassId,
+            reinterpret_cast<DWORD_PTR>(state))) {
+            RemovePropW(hwnd, kValentineWindowStateProperty);
+            delete state;
+            return;
+        }
+
+        // Apply the frame in-place. The CBT activation hook calls this before
+        // the first visible activation, so there is no need to hide/show the
+        // dialog (which itself caused a noticeable flash on older systems).
+        style &= ~static_cast<LONG_PTR>(WS_CAPTION);
+        if (!(state->originalStyle & WS_THICKFRAME)) style &= ~static_cast<LONG_PTR>(WS_THICKFRAME);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOREDRAW);
+
+        applyThemeToControlsInternal(hwnd, VRC_THEME_VALENTINE);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+    } else {
+        applyThemeToControlsInternal(hwnd, VRC_THEME_CLASSIC);
+        if (state) {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, state->originalStyle);
+            RemoveWindowSubclass(hwnd, ValentineSecondaryWindowSubclassProc, kValentineWindowSubclassId);
+            RemovePropW(hwnd, kValentineWindowStateProperty);
+            delete state;
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        InvalidateRect(hwnd, nullptr, TRUE);
+    }
+}
+
+BOOL CALLBACK ApplyTopLevelThemeEnumProc(HWND hwnd, LPARAM enable) {
+    applySecondaryWindowTheme(hwnd, enable != 0);
+    return TRUE;
+}
+
+void applyAllSecondaryWindowsTheme(bool enable) {
+    EnumThreadWindows(GetCurrentThreadId(), ApplyTopLevelThemeEnumProc, enable ? TRUE : FALSE);
+}
+
+LRESULT CALLBACK ThemeCbtHookProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HCBT_ACTIVATE && gUiTheme == VRC_THEME_VALENTINE) {
+        HWND candidate = reinterpret_cast<HWND>(wp);
+        if (candidate && IsWindow(candidate) && candidate != gMain)
+            applySecondaryWindowTheme(candidate, true);
+    }
+    return CallNextHookEx(gThemeCbtHook, code, wp, lp);
+}
+
+void installThemeCbtHook() {
+    if (!gThemeCbtHook)
+        gThemeCbtHook = SetWindowsHookExW(WH_CBT, ThemeCbtHookProc, nullptr, GetCurrentThreadId());
+}
+
+void uninstallThemeCbtHook() {
+    if (gThemeCbtHook) {
+        UnhookWindowsHookEx(gThemeCbtHook);
+        gThemeCbtHook = nullptr;
+    }
+}
+
+void applyPopupMenuTheme(HMENU menu) {
+    if (!menu) return;
+    const bool themed = gUiTheme == VRC_THEME_VALENTINE;
+    if (themed && !gThemeMenuBrush)
+        gThemeMenuBrush = CreateSolidBrush(VrcClassicGetThemePalette(VRC_THEME_VALENTINE).surfaceAlt);
+    MENUINFO info{}; info.cbSize = sizeof(info);
+    info.fMask = MIM_BACKGROUND;
+    info.hbrBack = themed && gThemeMenuBrush ? gThemeMenuBrush : GetSysColorBrush(COLOR_MENU);
+    SetMenuInfo(menu, &info);
+    const int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; ++i) {
+        HMENU child = GetSubMenu(menu, i);
+        if (child) applyPopupMenuTheme(child);
+    }
+}
+
+void applyMenuBackgroundTheme(bool enable) {
+    if (gThemeMenuBrush) { DeleteObject(gThemeMenuBrush); gThemeMenuBrush = nullptr; }
+    if (!gMainMenu) return;
+    if (enable) gThemeMenuBrush = CreateSolidBrush(VrcClassicGetThemePalette(VRC_THEME_VALENTINE).surfaceAlt);
+    MENUINFO info{}; info.cbSize = sizeof(info);
+    info.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
+    info.dwStyle = 0;
+    info.hbrBack = gThemeMenuBrush ? gThemeMenuBrush : GetSysColorBrush(COLOR_MENU);
+    SetMenuInfo(gMainMenu, &info);
+    for (int i = 0; i < GetMenuItemCount(gMainMenu); ++i) {
+        HMENU sub = GetSubMenu(gMainMenu, i);
+        if (sub) SetMenuInfo(sub, &info);
+    }
+}
+
+void applyMainTheme(HWND hwnd) {
+    const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+    if (gThemeWindowBrush) DeleteObject(gThemeWindowBrush);
+    if (gThemeSurfaceBrush) DeleteObject(gThemeSurfaceBrush);
+    gThemeWindowBrush = CreateSolidBrush(palette.window);
+    gThemeSurfaceBrush = CreateSolidBrush(palette.surface);
+    refreshThemePlaceholderImages();
+    const bool valentine = gUiTheme == VRC_THEME_VALENTINE;
+    applyMenuBackgroundTheme(valentine);
+    if (hwnd && IsWindow(hwnd)) {
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (valentine) {
+            style &= ~static_cast<LONG_PTR>(WS_CAPTION);
+            style |= WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetMenu(hwnd, nullptr);
+        } else {
+            style |= WS_CAPTION | WS_THICKFRAME;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetMenu(hwnd, gMainMenu);
+        }
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    if (gTree) { TreeView_SetBkColor(gTree, palette.surface); TreeView_SetTextColor(gTree, palette.text); }
+    if (gList) { ListView_SetBkColor(gList, palette.surface); ListView_SetTextBkColor(gList, palette.surface); ListView_SetTextColor(gList, palette.text); }
+    if (gTcPage) VRCClassicTC_SetTheme(gUiTheme);
+    if (gThemeMenu) {
+        CheckMenuItem(gThemeMenu, IDM_THEME_CLASSIC, MF_BYCOMMAND | (gUiTheme == VRC_THEME_CLASSIC ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(gThemeMenu, IDM_THEME_VALENTINE, MF_BYCOMMAND | (gUiTheme == VRC_THEME_VALENTINE ? MF_CHECKED : MF_UNCHECKED));
+    }
+    if (hwnd && IsWindow(hwnd)) {
+        applyThemeToControlsInternal(hwnd, gUiTheme);
+        if (gList && IsWindow(gList)) {
+            ListView_SetBkColor(gList, palette.surface);
+            ListView_SetTextBkColor(gList, palette.surface);
+            ListView_SetTextColor(gList, palette.text);
+            HWND header = ListView_GetHeader(gList);
+            if (header) applyOneControlTheme(header, valentine);
+        }
+        applyAllSecondaryWindowsTheme(valentine);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        UpdateWindow(hwnd);
+    }
+}
+
+BOOL CALLBACK UpdateOwnedWindowIconEnumProc(HWND window, LPARAM) {
+    wchar_t className[128]{};
+    GetClassNameW(window, className, static_cast<int>(std::size(className)));
+    if (wcsncmp(className, L"VRCClassic", 10) != 0) return TRUE;
+    if (gAppIconLarge) SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(gAppIconLarge));
+    if (gAppIconSmall) SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(gAppIconSmall));
+    SetClassLongPtrW(window, GCLP_HICON, reinterpret_cast<LONG_PTR>(gAppIconLarge));
+    SetClassLongPtrW(window, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(gAppIconSmall));
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    return TRUE;
+}
+
+void selectAppIconStyle(int style, bool saveSetting = true) {
+    gAppIconStyle = style == 0 ? 0 : 1;
+    gAppIconLarge = gAppIconStyle ? gAppIconValentineLarge : gAppIconLegacyLarge;
+    gAppIconSmall = gAppIconStyle ? gAppIconValentineSmall : gAppIconLegacySmall;
+    if (!gAppIconLarge) gAppIconLarge = gAppIconSmall;
+    if (!gAppIconSmall) gAppIconSmall = gAppIconLarge;
+    if (saveSetting) {
+        const std::wstring ini = appearanceSettingsIniPath();
+        WritePrivateProfileStringW(L"Appearance", L"AppIcon", gAppIconStyle ? L"1" : L"0", ini.c_str());
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, ini.c_str());
+    }
+    if (gMain && IsWindow(gMain)) {
+        EnumThreadWindows(GetCurrentThreadId(), UpdateOwnedWindowIconEnumProc, 0);
+        if (gTrayIconAdded) {
+            NOTIFYICONDATAW nid{};
+            nid.cbSize = sizeof(nid); nid.hWnd = gMain; nid.uID = 1;
+            nid.uFlags = NIF_ICON; nid.hIcon = gAppIconSmall;
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+    if (gAppIconMenu) {
+        CheckMenuItem(gAppIconMenu, IDM_APPICON_CURRENT,
+            MF_BYCOMMAND | (gAppIconStyle ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(gAppIconMenu, IDM_APPICON_0556,
+            MF_BYCOMMAND | (!gAppIconStyle ? MF_CHECKED : MF_UNCHECKED));
+    }
+}
+
+void selectMainTheme(HWND hwnd, int themeId) {
+    gUiTheme = themeId == VRC_THEME_VALENTINE ? VRC_THEME_VALENTINE : VRC_THEME_CLASSIC;
+    const std::wstring ini = appearanceSettingsIniPath();
+    WritePrivateProfileStringW(L"Appearance", L"Theme", gUiTheme == VRC_THEME_VALENTINE ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, ini.c_str());
+    applyMainTheme(hwnd);
+    setStatus(gUiTheme == VRC_THEME_VALENTINE ? L"已套用 VALENTINE 主題。" : L"已切換為 WindowsUI。 ");
 }
 
 void setupMenu(HWND hwnd) {
     HMENU menu = CreateMenu(); HMENU file = CreatePopupMenu(); HMENU view = CreatePopupMenu();
-    gSettingsMenu = CreatePopupMenu(); HMENU help = CreatePopupMenu();
+    gSettingsMenu = CreatePopupMenu(); HMENU help = CreatePopupMenu(); gThemeMenu = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, 1, uiText(L"登入...").c_str()); AppendMenuW(file, MF_STRING, 2, uiText(L"登出／切換帳戶").c_str()); AppendMenuW(file, MF_SEPARATOR, 0, nullptr); AppendMenuW(file, MF_STRING, 3, uiText(L"結束").c_str());
     AppendMenuW(view, MF_STRING, 4, uiText(L"重新整理\tF5").c_str());
+    AppendMenuW(gThemeMenu, MF_STRING, IDM_THEME_CLASSIC, L"WindowsUI");
+    AppendMenuW(gThemeMenu, MF_STRING, IDM_THEME_VALENTINE, L"VALENTINE");
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(view, MF_POPUP, reinterpret_cast<UINT_PTR>(gThemeMenu), L"主題");
     AppendMenuW(gSettingsMenu, MF_STRING, IDM_OPEN_SETTINGS, uiText(L"開啟程式設定…").c_str());
+    gAppIconMenu = CreatePopupMenu();
+    AppendMenuW(gAppIconMenu, MF_STRING, IDM_APPICON_CURRENT, L"目前圖示（紅心）");
+    AppendMenuW(gAppIconMenu, MF_STRING, IDM_APPICON_0556, L"0.5.56 原版圖示");
+    AppendMenuW(gSettingsMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(gAppIconMenu), L"程式圖示");
+    CheckMenuItem(gAppIconMenu, IDM_APPICON_CURRENT,
+        MF_BYCOMMAND | (gAppIconStyle ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(gAppIconMenu, IDM_APPICON_0556,
+        MF_BYCOMMAND | (!gAppIconStyle ? MF_CHECKED : MF_UNCHECKED));
     AppendMenuW(help, MF_STRING, 5, uiText(L"關於 VRC Classic").c_str()); AppendMenuW(help, MF_STRING, 6, uiText(L"VRChat API 使用說明").c_str());
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), uiText(L"檔案(&F)").c_str());
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(view), uiText(L"檢視(&V)").c_str());
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(gSettingsMenu), uiText(L"設定(&S)").c_str());
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help), uiText(L"說明(&H)").c_str()); SetMenu(hwnd, menu);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help), uiText(L"說明(&H)").c_str());
+    gMainMenu = menu;
+    if (gUiTheme == VRC_THEME_VALENTINE) SetMenu(hwnd, nullptr);
+    else SetMenu(hwnd, gMainMenu);
 }
 void openPrintStickerPreview(HWND owner, const Json& item) {
     const std::string url = resourceImageUrl(ViewKind::PrintsStickers, item);
@@ -10383,15 +12167,133 @@ void openPrintStickerPreview(HWND owner, const Json& item) {
     setStatus(L"正在載入圖片預覽…");
 }
 
+void paintValentineClientBackground(HDC dc, const RECT& client);
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_NCCALCSIZE:
+        if (gUiTheme == VRC_THEME_VALENTINE) {
+            const LRESULT base = DefWindowProcW(hwnd, msg, wp, lp);
+            RECT* client = wp ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0]
+                              : reinterpret_cast<RECT*>(lp);
+            if (client) client->top += kValentineChromeHeight;
+            return base;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_NCPAINT:
+        if (gUiTheme == VRC_THEME_VALENTINE) {
+            DefWindowProcW(hwnd, msg, wp, lp);
+            paintValentineNonClient(hwnd);
+            return 0;
+        }
+        break;
+    case WM_NCACTIVATE:
+        if (gUiTheme == VRC_THEME_VALENTINE) {
+            const LRESULT result = DefWindowProcW(hwnd, msg, wp, lp);
+            paintValentineNonClient(hwnd);
+            return result;
+        }
+        break;
+    case WM_NCHITTEST:
+        if (gUiTheme == VRC_THEME_VALENTINE) {
+            RECT wr{}; if (!GetWindowRect(hwnd, &wr)) return HTCLIENT;
+            const int bx = valentineFrameBorderX();
+            const int by = valentineFrameBorderY();
+            const int x = GET_X_LPARAM(lp) - wr.left;
+            const int y = GET_Y_LPARAM(lp) - wr.top;
+            const int width = wr.right - wr.left;
+            const int height = wr.bottom - wr.top;
+            if (!IsZoomed(hwnd)) {
+                if (x < bx && y < by) return HTTOPLEFT;
+                if (x >= width - bx && y < by) return HTTOPRIGHT;
+                if (x < bx && y >= height - by) return HTBOTTOMLEFT;
+                if (x >= width - bx && y >= height - by) return HTBOTTOMRIGHT;
+                if (x < bx) return HTLEFT;
+                if (x >= width - bx) return HTRIGHT;
+                if (y < by) return HTTOP;
+                if (y >= height - by) return HTBOTTOM;
+            }
+            if (y >= by && y < by + kValentineCaptionHeight) {
+                const int right = width - bx - 7;
+                if (x >= right - 38) return HTCLOSE;
+                if (x >= right - 38 - 3 - 38) return HTMAXBUTTON;
+                if (x >= right - 38 - 3 - 38 - 3 - 38) return HTMINBUTTON;
+                return HTCAPTION;
+            }
+            if (y >= by + kValentineCaptionHeight && y < by + kValentineChromeHeight) return HTCLIENT;
+        }
+        break;
+    case WM_NCMOUSEMOVE:
+        if (gUiTheme == VRC_THEME_VALENTINE) {
+            const int hot = wp == HTMINBUTTON ? 1 : wp == HTMAXBUTTON ? 2 : wp == HTCLOSE ? 3 : 0;
+            if (hot != gValentineHotCaptionButton) {
+                gValentineHotCaptionButton = hot;
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+            }
+            TRACKMOUSEEVENT track{}; track.cbSize = sizeof(track);
+            track.dwFlags = TME_LEAVE | TME_NONCLIENT; track.hwndTrack = hwnd;
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (gUiTheme == VRC_THEME_VALENTINE && gValentineHotMenuItem != -1) {
+            gValentineHotMenuItem = -1;
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+            return 0;
+        }
+        break;
+    case WM_NCMOUSELEAVE:
+        if (gUiTheme == VRC_THEME_VALENTINE) {
+            gValentineHotCaptionButton = 0;
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+            return 0;
+        }
+        break;
+    case WM_NCLBUTTONDOWN:
+        if (gUiTheme == VRC_THEME_VALENTINE) {
+            if (wp == HTCLOSE) { SendMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
+            if (wp == HTMINBUTTON) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+            if (wp == HTMAXBUTTON) { SendMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0); return 0; }
+        }
+        break;
     case WM_ERASEBKGND: {
+        HDC dc = reinterpret_cast<HDC>(wp);
         RECT client{}; GetClientRect(hwnd, &client);
-        FillRect(reinterpret_cast<HDC>(wp), &client, GetSysColorBrush(COLOR_BTNFACE));
+        paintValentineClientBackground(dc, client);
         return 1;
     }
+    case WM_CTLCOLORMSGBOX:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSCROLLBAR: {
+        HDC dc = reinterpret_cast<HDC>(wp);
+        const VrcThemePalette palette = VrcClassicGetThemePalette(gUiTheme);
+        const bool scrollbar = msg == WM_CTLCOLORSCROLLBAR;
+        const bool content = msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX || msg == WM_CTLCOLORBTN;
+        SetTextColor(dc, palette.text);
+        SetBkColor(dc, scrollbar ? palette.surfaceAlt : (content ? palette.surface : palette.window));
+        // Opaque text backgrounds avoid stale glyph backing pixels on systems
+        // without DWM composition (notably older Windows / classic themes).
+        SetBkMode(dc, OPAQUE);
+        HBRUSH brush = (content || scrollbar) ? gThemeSurfaceBrush : gThemeWindowBrush;
+        return reinterpret_cast<LRESULT>(brush ? brush : GetSysColorBrush(COLOR_BTNFACE));
+    }
     case WM_CREATE: {
-        gMain = hwnd; loadProgramSettings(); trimImageCache(); loadNotificationSoundSettings(); loadWindowSettings();
+        gMain = hwnd;
+        if (gAppIconLarge) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(gAppIconLarge));
+        if (gAppIconSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(gAppIconSmall));
+        loadProgramSettings(); trimImageCache(); loadNotificationSoundSettings(); loadWindowSettings();
+        const std::wstring appearanceIni = appearanceSettingsIniPath();
+        int savedTheme = GetPrivateProfileIntW(L"Appearance", L"Theme", -1, appearanceIni.c_str());
+        if (savedTheme < 0) savedTheme = GetPrivateProfileIntW(L"Appearance", L"Theme", VRC_THEME_CLASSIC, settingsIniPath().c_str());
+        gUiTheme = savedTheme == VRC_THEME_VALENTINE ? VRC_THEME_VALENTINE : VRC_THEME_CLASSIC;
+        loadValentineThemeResources();
+        // CBT activation hook themes newly-created top-level windows before
+        // their first visible activation; the discovery timer remains a fallback.
+        installThemeCbtHook();
         { const std::wstring ini = settingsIniPath();
           gColumnFriendAdded = GetPrivateProfileIntW(L"Columns",L"FriendAdded",0,ini.c_str()) != 0;
           gColumnDateJoined = GetPrivateProfileIntW(L"Columns",L"DateJoined",0,ini.c_str()) != 0;
@@ -10491,22 +12393,39 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         layout(hwnd);
         loadPagingSettings();
         SetTimer(hwnd, IDT_AUTO_REFRESH, 5000, nullptr);
+        SetTimer(hwnd, IDT_THEME_DISCOVERY, 1000, nullptr);
         CheckDlgButton(hwnd, IDC_REMEMBER_ACCOUNT, BST_CHECKED);
         CheckDlgButton(hwnd, IDC_REMEMBER_PASSWORD, BST_UNCHECKED);
         loadSavedAccounts();
         updateLoggedInUi();
         restoreSavedSession();
         ShowWindow(gSortLabel, SW_HIDE); ShowWindow(gSort, SW_HIDE); ShowWindow(gMoveUp, SW_HIDE); ShowWindow(gMoveDown, SW_HIDE);
+        applyMainTheme(hwnd);
         setStatus(uiText(L"就緒。可輸入帳號，或使用帳號欄的下拉箭頭選擇已保存帳號。")); return 0;
     }
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED && gMinimizeToTray) { ShowWindow(hwnd, SW_HIDE); return 0; }
-        layout(hwnd); return 0;
+        layout(hwnd);
+        if (gUiTheme == VRC_THEME_VALENTINE) applyThemeToControlsInternal(hwnd, VRC_THEME_VALENTINE);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
     case WM_CLOSE:
         if (gCloseToTray) { ShowWindow(hwnd, SW_HIDE); return 0; }
         DestroyWindow(hwnd); return 0;
+    case WM_PARENTNOTIFY:
+        if (gUiTheme == VRC_THEME_VALENTINE && LOWORD(wp) == WM_CREATE) {
+            HWND child = reinterpret_cast<HWND>(lp);
+            // Theme only the newly-created child here. The discovery timer is
+            // the fallback for descendants created later by nested controls.
+            if (child && IsWindow(child)) applyOneControlTheme(child, true);
+        }
+        break;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
+        case IDM_THEME_CLASSIC: selectMainTheme(hwnd, VRC_THEME_CLASSIC); return 0;
+        case IDM_THEME_VALENTINE: selectMainTheme(hwnd, VRC_THEME_VALENTINE); return 0;
+        case IDM_APPICON_CURRENT: selectAppIconStyle(1); return 0;
+        case IDM_APPICON_0556: selectAppIconStyle(0); return 0;
         case IDC_LOGIN: doLogin(); return 0;
         case IDC_USERNAME:
             if (HIWORD(wp) == CBN_SELCHANGE) loadSelectedAccountPassword();
@@ -10900,7 +12819,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 4: if (!gCurrentUser.str("id").empty()) loadView(); return 0;
         case 5: {
             const std::wstring aboutText =
-                uiText(L"VRC Classic 0.5.46\n原生 Win32 VRChat Companion\n\n") +
+                uiText(L"VRC Classic 0.5.58\n原生 Win32 VRChat Companion\n\n") +
                 uiText(L"Copyright © KAGAMINEENA 2026\nTASOFT 1997–2026\n\n本程式為開源、免費軟體。\n本程式不是 VRChat 官方軟體，也不是 VRChat／VRCX 官方分支。\n親密值計算系統僅限本機運作，並非 VRChat 官方資料。\n\n本程式依現況提供，使用者應自行承擔使用本程式所產生的風險與後果；KAGAMINEENA 不對因使用本程式而產生的任何損失或後果負責。" );
             MessageBoxW(hwnd, aboutText.c_str(), kAppName, MB_OK | MB_ICONINFORMATION); return 0;
         }
@@ -10908,6 +12827,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_MOUSEMOVE:
+        if (gUiTheme == VRC_THEME_VALENTINE) {
+            if (GET_Y_LPARAM(lp) < 0) {
+                POINT screenPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                ClientToScreen(hwnd, &screenPoint);
+                const int hot = valentineMenuIndexAt(hwnd, screenPoint);
+                if (hot != gValentineHotMenuItem) {
+                    gValentineHotMenuItem = hot;
+                    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+                }
+                TRACKMOUSEEVENT track{}; track.cbSize = sizeof(track);
+                track.dwFlags = TME_LEAVE; track.hwndTrack = hwnd;
+                TrackMouseEvent(&track);
+                return 0;
+            } else if (gValentineHotMenuItem != -1) {
+                gValentineHotMenuItem = -1;
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+            }
+        }
         if (gFriendDragActive && gFriendDragImage) {
             POINT screenPoint{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
             ClientToScreen(hwnd, &screenPoint);
@@ -10919,6 +12856,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
+    case WM_LBUTTONDOWN:
+        if (gUiTheme == VRC_THEME_VALENTINE && GET_Y_LPARAM(lp) < 0) {
+            POINT screenPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ClientToScreen(hwnd, &screenPoint);
+            openValentineMenuAt(hwnd, screenPoint);
+            return 0;
+        }
+        break;
     case WM_LBUTTONUP:
         if (gFriendDragActive) { finishFriendDrag(true); return 0; }
         break;
@@ -10926,30 +12871,197 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (gFriendDragActive && reinterpret_cast<HWND>(lp) != hwnd) finishFriendDrag(false);
         break;
     case WM_NOTIFY:
-        if (reinterpret_cast<NMHDR*>(lp)->hwndFrom == gList && gView == ViewKind::FriendLocations &&
+        if (gUiTheme == VRC_THEME_VALENTINE &&
+            reinterpret_cast<NMHDR*>(lp)->hwndFrom == gTree &&
             reinterpret_cast<NMHDR*>(lp)->code == NM_CUSTOMDRAW) {
-            auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
+            auto* draw = reinterpret_cast<NMTVCUSTOMDRAW*>(lp);
+            const VrcThemePalette treePalette = VrcClassicGetThemePalette(gUiTheme);
             if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                // Keep the real selection state for keyboard/double-click behavior,
-                // but suppress the themed blue selection fill in this view.
+                const bool selected = (draw->nmcd.uItemState & CDIS_SELECTED) != 0;
+                draw->clrText = selected ? treePalette.selectionText : treePalette.text;
+                draw->clrTextBk = selected ? treePalette.selection : treePalette.surface;
+                return CDRF_NEWFONT;
+            }
+            return CDRF_DODEFAULT;
+        }
+        if ((gUiTheme == VRC_THEME_VALENTINE || gView == ViewKind::FriendLocations) &&
+            reinterpret_cast<NMHDR*>(lp)->hwndFrom == gList &&
+            reinterpret_cast<NMHDR*>(lp)->code == NM_CUSTOMDRAW) {
+            auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
+            const VrcThemePalette listPalette = VrcClassicGetThemePalette(gUiTheme);
+            const bool friendLocationsView = gView == ViewKind::FriendLocations;
+            if (draw->nmcd.dwDrawStage == CDDS_PREPAINT && draw->dwItemType != LVCDI_GROUP)
+                return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+
+            // Group headers in LVS_GROUPVIEW are not list items. Handle them
+            // explicitly instead of interpreting the group ID as a row index;
+            // that prevents the black default group blocks on account sections.
+            if (draw->dwItemType == LVCDI_GROUP &&
+                (draw->nmcd.dwDrawStage == CDDS_PREPAINT ||
+                 draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT)) {
+                const bool themed = gUiTheme == VRC_THEME_VALENTINE;
+                const COLORREF groupBack = themed ? listPalette.surfaceAlt : GetSysColor(COLOR_BTNFACE);
+                const COLORREF groupText = themed ? listPalette.headerText : GetSysColor(COLOR_BTNTEXT);
+                const COLORREF groupEdge = themed ? listPalette.border : GetSysColor(COLOR_3DSHADOW);
+                wchar_t headerText[512]{};
+                LVGROUP group{};
+                group.cbSize = sizeof(group);
+                group.mask = LVGF_HEADER | LVGF_STATE;
+                group.stateMask = LVGS_COLLAPSED;
+                group.pszHeader = headerText;
+                group.cchHeader = static_cast<int>(std::size(headerText));
+                const int groupId = static_cast<int>(draw->nmcd.dwItemSpec);
+                const int gotGroup = ListView_GetGroupInfo(gList, groupId, &group);
+                if (gotGroup >= 0 && headerText[0]) {
+                    RECT groupRect = draw->nmcd.rc;
+                    HBRUSH background = CreateSolidBrush(groupBack);
+                    if (background) { FillRect(draw->nmcd.hdc, &groupRect, background); DeleteObject(background); }
+                    HPEN border = CreatePen(PS_SOLID, 1, groupEdge);
+                    if (border) {
+                        HGDIOBJ oldPen = SelectObject(draw->nmcd.hdc, border);
+                        MoveToEx(draw->nmcd.hdc, groupRect.left, groupRect.bottom - 1, nullptr);
+                        LineTo(draw->nmcd.hdc, groupRect.right, groupRect.bottom - 1);
+                        SelectObject(draw->nmcd.hdc, oldPen); DeleteObject(border);
+                    }
+                    const bool collapsed = (group.state & LVGS_COLLAPSED) != 0;
+                    const int cy = (groupRect.top + groupRect.bottom) / 2;
+                    POINT arrow[3]{};
+                    if (collapsed) {
+                        arrow[0] = POINT{groupRect.left + 9, cy - 4};
+                        arrow[1] = POINT{groupRect.left + 9, cy + 4};
+                        arrow[2] = POINT{groupRect.left + 14, cy};
+                    } else {
+                        arrow[0] = POINT{groupRect.left + 7, cy - 2};
+                        arrow[1] = POINT{groupRect.left + 15, cy - 2};
+                        arrow[2] = POINT{groupRect.left + 11, cy + 3};
+                    }
+                    HBRUSH arrowBrush = CreateSolidBrush(groupText);
+                    if (arrowBrush) {
+                        HGDIOBJ oldBrush = SelectObject(draw->nmcd.hdc, arrowBrush);
+                        HGDIOBJ oldPen = SelectObject(draw->nmcd.hdc, GetStockObject(NULL_PEN));
+                        Polygon(draw->nmcd.hdc, arrow, 3);
+                        SelectObject(draw->nmcd.hdc, oldPen); SelectObject(draw->nmcd.hdc, oldBrush);
+                        DeleteObject(arrowBrush);
+                    }
+                    RECT textRect = groupRect;
+                    textRect.left += 22; textRect.right -= 8;
+                    SetBkMode(draw->nmcd.hdc, TRANSPARENT);
+                    SetTextColor(draw->nmcd.hdc, groupText);
+                    HFONT groupFont = gFont ? gFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+                    HGDIOBJ oldFont = SelectObject(draw->nmcd.hdc, groupFont);
+                    DrawTextW(draw->nmcd.hdc, headerText, -1, &textRect,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    SelectObject(draw->nmcd.hdc, oldFont);
+                    return CDRF_SKIPDEFAULT;
+                }
+                // If the group metadata is unavailable, keep the native painter
+                // rather than replacing the header with an empty rectangle.
+                return CDRF_DODEFAULT;
+            }
+
+            if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                const int row = static_cast<int>(draw->nmcd.dwItemSpec);
+                const bool selected = row >= 0 &&
+                    (ListView_GetItemState(gList, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                const COLORREF rowColor = selected
+                    ? (gUiTheme == VRC_THEME_VALENTINE ? listPalette.selection : GetSysColor(COLOR_HIGHLIGHT))
+                    : (gUiTheme == VRC_THEME_VALENTINE
+                        ? ((row & 1) ? listPalette.surfaceAlt : listPalette.surface)
+                        : GetSysColor(COLOR_WINDOW));
                 draw->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS);
-                FillRect(draw->nmcd.hdc, &draw->nmcd.rc, GetSysColorBrush(COLOR_WINDOW));
-                draw->clrTextBk = GetSysColor(COLOR_WINDOW);
-                draw->clrText = GetSysColor(COLOR_WINDOWTEXT);
-                SetBkMode(draw->nmcd.hdc, OPAQUE);
-                SetBkColor(draw->nmcd.hdc, draw->clrTextBk);
-                return CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT;
+                HBRUSH rowBrush = CreateSolidBrush(rowColor);
+                if (rowBrush) { FillRect(draw->nmcd.hdc, &draw->nmcd.rc, rowBrush); DeleteObject(rowBrush); }
+                draw->clrTextBk = rowColor;
+                draw->clrText = selected
+                    ? (gUiTheme == VRC_THEME_VALENTINE ? listPalette.selectionText : GetSysColor(COLOR_HIGHLIGHTTEXT))
+                    : (gUiTheme == VRC_THEME_VALENTINE ? listPalette.text : GetSysColor(COLOR_WINDOWTEXT));
+                return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT | CDRF_NEWFONT;
             }
             if (draw->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
                 const int row = static_cast<int>(draw->nmcd.dwItemSpec);
-                const bool selected = (draw->nmcd.uItemState & CDIS_SELECTED) != 0;
-                draw->clrTextBk = GetSysColor(COLOR_WINDOW);
-                draw->clrText = GetSysColor(COLOR_WINDOWTEXT);
-                if (draw->iSubItem == 0 && row >= 0 && row < static_cast<int>(gRows.size()) && !selected)
-                    draw->clrText = profileStatusColor(gRows[static_cast<size_t>(row)]);
+                const bool selected = row >= 0 &&
+                    (ListView_GetItemState(gList, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                const COLORREF cellBack = selected
+                    ? (gUiTheme == VRC_THEME_VALENTINE ? listPalette.selection : GetSysColor(COLOR_HIGHLIGHT))
+                    : (gUiTheme == VRC_THEME_VALENTINE
+                        ? ((row & 1) ? listPalette.surfaceAlt : listPalette.surface)
+                        : GetSysColor(COLOR_WINDOW));
+                const COLORREF cellText = selected
+                    ? (gUiTheme == VRC_THEME_VALENTINE ? listPalette.selectionText : GetSysColor(COLOR_HIGHLIGHTTEXT))
+                    : (gUiTheme == VRC_THEME_VALENTINE ? listPalette.text : GetSysColor(COLOR_WINDOWTEXT));
+                draw->clrTextBk = cellBack;
+                draw->clrText = cellText;
                 SetBkMode(draw->nmcd.hdc, OPAQUE);
-                SetBkColor(draw->nmcd.hdc, draw->clrTextBk);
+                SetBkColor(draw->nmcd.hdc, cellBack);
+
+                if (friendLocationsView) {
+                    int nameSubItem = -1;
+                    for (size_t column = 0; column < gColumnDefs.size(); ++column)
+                        if (gColumnDefs[column].key == COL_NAME) { nameSubItem = static_cast<int>(column); break; }
+                    if (draw->iSubItem == nameSubItem && row >= 0 && row < static_cast<int>(gRows.size())) {
+                        RECT cell{};
+                        if (ListView_GetSubItemRect(gList, row, nameSubItem, LVIR_BOUNDS, &cell)) {
+                            HBRUSH backBrush = CreateSolidBrush(cellBack);
+                            if (backBrush) { FillRect(draw->nmcd.hdc, &cell, backBrush); DeleteObject(backBrush); }
+                            // Preserve the optional 48x36 friend preview. Because
+                            // this name subitem is owner-drawn, its image must be
+                            // painted explicitly before the LED and text.
+                            bool hasFriendThumbnail = false;
+                            int thumbnailWidth = 0;
+                            if (gShowFriendImages && gResourceImageList &&
+                                ListView_GetImageList(gList, LVSIL_SMALL) == gResourceImageList) {
+                                LVITEMW imageItem{};
+                                imageItem.mask = LVIF_IMAGE;
+                                imageItem.iItem = row;
+                                imageItem.iSubItem = nameSubItem;
+                                if (ListView_GetItem(gList, &imageItem) && imageItem.iImage >= 0) {
+                                    const int imageY = cell.top + (std::max)(0,
+                                        (static_cast<int>(cell.bottom - cell.top) - 36) / 2);
+                                    ImageList_DrawEx(gResourceImageList, imageItem.iImage, draw->nmcd.hdc,
+                                        cell.left + 4, imageY, 48, 36, CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
+                                    hasFriendThumbnail = true;
+                                    thumbnailWidth = 48;
+                                }
+                            }
+                            const COLORREF led = profileStatusColor(gRows[static_cast<size_t>(row)]);
+                            const COLORREF edge = RGB(GetRValue(led) * 2 / 3,
+                                GetGValue(led) * 2 / 3, GetBValue(led) * 2 / 3);
+                            const int diameter = (std::min)(11, (std::max)(6, static_cast<int>(cell.bottom - cell.top) - 10));
+                            // When thumbnails are enabled, put the lamp after the
+                            // thumbnail; otherwise keep it at the leading edge.
+                            const int lampX = cell.left + (hasFriendThumbnail ? thumbnailWidth + 8 : 8);
+                            const int lampY = (cell.top + cell.bottom - diameter) / 2;
+                            RECT lampRect{lampX, lampY, lampX + diameter, lampY + diameter};
+                            HBRUSH lampBrush = CreateSolidBrush(led);
+                            HPEN lampPen = CreatePen(PS_SOLID, 1, edge);
+                            if (lampBrush && lampPen) {
+                                HGDIOBJ oldBrush = SelectObject(draw->nmcd.hdc, lampBrush);
+                                HGDIOBJ oldPen = SelectObject(draw->nmcd.hdc, lampPen);
+                                Ellipse(draw->nmcd.hdc, lampRect.left, lampRect.top, lampRect.right, lampRect.bottom);
+                                SelectObject(draw->nmcd.hdc, oldPen); SelectObject(draw->nmcd.hdc, oldBrush);
+                            }
+                            if (lampPen) DeleteObject(lampPen);
+                            if (lampBrush) DeleteObject(lampBrush);
+                            RECT shine{lampX + 2, lampY + 2, lampX + 5, lampY + 5};
+                            HBRUSH shineBrush = CreateSolidBrush(RGB(255, 255, 255));
+                            if (shineBrush) { Ellipse(draw->nmcd.hdc, shine.left, shine.top, shine.right, shine.bottom); DeleteObject(shineBrush); }
+
+                            const std::wstring friendName = columnValue(gRows[static_cast<size_t>(row)], gView, COL_NAME);
+                            RECT textRect = cell;
+                            textRect.left = lampX + diameter + 7;
+                            textRect.right -= 4;
+                            SetBkMode(draw->nmcd.hdc, TRANSPARENT);
+                            SetTextColor(draw->nmcd.hdc, cellText);
+                            HFONT listFont = gFont ? gFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+                            HGDIOBJ oldFont = SelectObject(draw->nmcd.hdc, listFont);
+                            DrawTextW(draw->nmcd.hdc, friendName.c_str(), static_cast<int>(friendName.size()),
+                                &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                            if (oldFont) SelectObject(draw->nmcd.hdc, oldFont);
+                            return CDRF_SKIPDEFAULT;
+                        }
+                    }
+                }
                 return CDRF_NEWFONT;
             }
             return CDRF_DODEFAULT;
@@ -10987,6 +13099,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                         AppendMenuW(roomMenu, MF_STRING, IDM_ROOM_LAUNCH, uiText(L"在 VRChat 中開啟此房間").c_str());
                         POINT screenPoint = clientPoint; ClientToScreen(gList, &screenPoint);
+                        applyPopupMenuTheme(roomMenu);
                         TrackPopupMenu(roomMenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, screenPoint.x, screenPoint.y, 0, hwnd, nullptr);
                         DestroyMenu(roomMenu);
                     }
@@ -11028,7 +13141,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             AppendMenuW(menu, MF_STRING | (hasWorld ? MF_ENABLED : MF_GRAYED), IDM_ROOM_COPY_WORLD_ID, uiText(L"複製世界 ID").c_str());
             AppendMenuW(menu, MF_STRING | (!instanceId.empty() ? MF_ENABLED : MF_GRAYED), IDM_ROOM_COPY_ROOM_ID, uiText(L"複製房間 ID（Instance）").c_str());
             AppendMenuW(menu, MF_STRING | (hasRoom ? MF_ENABLED : MF_GRAYED), IDM_ROOM_COPY, uiText(L"複製完整房間 ID").c_str());
-            TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, screen.x, screen.y, 0, hwnd, nullptr);
+            applyPopupMenuTheme(menu);
+                        TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, screen.x, screen.y, 0, hwnd, nullptr);
             DestroyMenu(menu);
             return 0;
         }
@@ -11045,7 +13159,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const std::wstring label = jsonText(row, "displayName");
             const bool editable = label == L"顯示名稱" || label == L"稱謂" || label == L"個人簡介" || label == L"狀態訊息" || label == L"社交狀態";
             if (editable && !gCurrentUser.str("id").empty()) AppendMenuW(menu, MF_STRING, 2, uiText(L"在 VRChat 網站修改此欄位…").c_str());
-            const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_RIGHTBUTTON, screen.x, screen.y, 0, hwnd, nullptr);
+            applyPopupMenuTheme(menu);
+    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_RIGHTBUTTON, screen.x, screen.y, 0, hwnd, nullptr);
             DestroyMenu(menu);
             if (command == 1) copyTextToClipboard(hwnd, jsonText(row, "value"));
             else if (command == 2) {
@@ -11090,6 +13205,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         return 0;
                     }
                     gTcPageAccountId = accountId;
+                    VRCClassicTC_SetTheme(gUiTheme);
                 }
                 gTcPageActive = true;
                 layout(hwnd);
@@ -11242,7 +13358,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (v2) {
                 if (item.str("canDelete") == "true" || !item.has("canDelete")) AppendMenuW(popup, MF_STRING, IDM_NOTIFICATION_HIDE, uiText(L"刪除通知").c_str());
             } else if (!legacyFriendRequest) AppendMenuW(popup, MF_STRING, IDM_NOTIFICATION_HIDE, uiText(L"隱藏通知").c_str());
-            UINT cmd = TrackPopupMenu(popup, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, point.x, point.y, 0, hwnd, nullptr);
+            applyPopupMenuTheme(popup);
+    UINT cmd = TrackPopupMenu(popup, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD, point.x, point.y, 0, hwnd, nullptr);
             DestroyMenu(popup);
             if (cmd == IDM_NOTIFICATION_DETAILS) showDetail(item, ViewKind::Notifications);
             else if (cmd == IDM_NOTIFICATION_SENDER_PROFILE) { Json synthetic; synthetic.value = Json::Object{{"id", Json{senderId}}}; showDetail(synthetic, ViewKind::Friends); }
@@ -11271,7 +13388,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             AppendMenuW(menu, MF_STRING, IDM_RESOURCE_SAVE_IMAGE, uiText(L"另存圖片…").c_str());
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, IDC_RESOURCE_UPLOAD, uiText(L"前往 VRChat 官方上傳頁面…").c_str());
-            const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, nullptr);
+            applyPopupMenuTheme(menu);
+    const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, nullptr);
             DestroyMenu(menu);
             if (selected) PostMessageW(hwnd, WM_COMMAND, selected, 0);
             return 0;
@@ -11322,7 +13440,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (gContextUserIsFriend) AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(popup, MF_STRING, IDM_USER_BLOCK, uiText(L"加入黑名單…").c_str());
             }
-            TrackPopupMenu(popup, TPM_LEFTALIGN | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, nullptr);
+            applyPopupMenuTheme(popup);
+                        TrackPopupMenu(popup, TPM_LEFTALIGN | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, nullptr);
             DestroyMenu(popup); return 0;
         }
         if (reinterpret_cast<NMHDR*>(lp)->hwndFrom == gList && reinterpret_cast<NMHDR*>(lp)->code == NM_DBLCLK) {
@@ -11353,7 +13472,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd);
             return 0;
         }
-        if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == WM_CONTEXTMENU) {
+        if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) {
             POINT point{}; GetCursorPos(&point);
             HMENU trayMenu = CreatePopupMenu();
             if (trayMenu) {
@@ -11361,7 +13480,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 AppendMenuW(trayMenu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(trayMenu, MF_STRING, IDM_TRAY_EXIT, uiText(L"結束 VRC Classic").c_str());
                 SetForegroundWindow(hwnd);
-                const UINT selected = TrackPopupMenu(trayMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                applyPopupMenuTheme(trayMenu);
+    const UINT selected = TrackPopupMenu(trayMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                     point.x, point.y, 0, hwnd, nullptr);
                 if (selected) PostMessageW(hwnd, WM_COMMAND, selected, 0);
                 DestroyMenu(trayMenu);
@@ -11371,6 +13491,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_TIMER:
+        if (wp == IDT_THEME_DISCOVERY) {
+            if (gUiTheme == VRC_THEME_VALENTINE) applyAllSecondaryWindowsTheme(true);
+            return 0;
+        }
         if (wp == IDT_AUTO_REFRESH) {
             if (gSignalIndicator) InvalidateRect(gSignalIndicator, nullptr, FALSE);
             refreshVisibleViewInBackground();
@@ -11781,9 +13905,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY:
+        uninstallThemeCbtHook();
         if (gTcPage) { VRCClassicTC_DestroyPage(gTcPage); gTcPage = nullptr; gTcPageActive = false; gTcPageAccountId.clear(); }
         KillTimer(hwnd, IDT_TRANSFER_FLOW);
         KillTimer(hwnd, IDT_AUTO_REFRESH);
+        KillTimer(hwnd, IDT_THEME_DISCOVERY);
         KillTimer(hwnd, IDT_NOTIFICATION_POPUP);
         if (gFriendLocationGroupImages) { ImageList_Destroy(gFriendLocationGroupImages); gFriendLocationGroupImages = nullptr; }
         if (gResourceImageList) { ImageList_Destroy(gResourceImageList); gResourceImageList = nullptr; }
@@ -11795,12 +13921,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (gComputerIcon) DestroyIcon(gComputerIcon);
         if (gServerIcon) DestroyIcon(gServerIcon);
         if (gFont) DeleteObject(gFont);
+        if (gThemeWindowBrush) { DeleteObject(gThemeWindowBrush); gThemeWindowBrush = nullptr; }
+        if (gThemeSurfaceBrush) { DeleteObject(gThemeSurfaceBrush); gThemeSurfaceBrush = nullptr; }
+        if (gThemeMenuBrush) { DeleteObject(gThemeMenuBrush); gThemeMenuBrush = nullptr; }
+        gValentineHeaderBitmap.reset();
+        if (gValentineHeaderStream) { gValentineHeaderStream->Release(); gValentineHeaderStream = nullptr; }
+        gValentineWatermarkBitmap.reset();
+        gValentineButtonBitmap.reset(); gValentineMenuBitmap.reset();
+        gValentineTransferComputerBitmap.reset(); gValentineTransferServerBitmap.reset();
+        if (gValentineWatermarkStream) { gValentineWatermarkStream->Release(); gValentineWatermarkStream = nullptr; }
+        if (gValentineButtonStream) { gValentineButtonStream->Release(); gValentineButtonStream = nullptr; }
+        if (gValentineMenuStream) { gValentineMenuStream->Release(); gValentineMenuStream = nullptr; }
+        if (gValentineTransferComputerStream) { gValentineTransferComputerStream->Release(); gValentineTransferComputerStream = nullptr; }
+        if (gValentineTransferServerStream) { gValentineTransferServerStream->Release(); gValentineTransferServerStream = nullptr; }
+        if (gMainMenu) { SetMenu(hwnd, nullptr); DestroyMenu(gMainMenu); gMainMenu = nullptr; }
         PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 } // namespace
+
+extern "C" void VRCClassicApplyThemeToControls(HWND root, int themeId) {
+    applyThemeToControlsInternal(root, themeId);
+}
+
+extern "C" void VRCClassicPaintThemeBackground(HDC dc, const RECT* rc, int themeId) {
+    if (!dc || !rc) return;
+    const int previous = gUiTheme;
+    gUiTheme = themeId == VRC_THEME_VALENTINE ? VRC_THEME_VALENTINE : VRC_THEME_CLASSIC;
+    paintValentineClientBackground(dc, *rc);
+    gUiTheme = previous;
+}
 
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     Gdiplus::GdiplusStartupInput gdiplusInput;
@@ -11809,7 +13961,23 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES};
     InitCommonControlsEx(&icc);
     WNDCLASSEXW wc{sizeof(wc)}; wc.lpfnWndProc = WndProc; wc.hInstance = instance; wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION); wc.hIconSm = wc.hIcon; wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    const std::wstring appearanceIni = appearanceSettingsIniPath();
+    gAppIconStyle = GetPrivateProfileIntW(L"Appearance", L"AppIcon", 1, appearanceIni.c_str()) == 0 ? 0 : 1;
+    gAppIconValentineLarge = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_VALENTINE),
+        IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR));
+    gAppIconValentineSmall = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_VALENTINE),
+        IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    gAppIconLegacyLarge = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_LEGACY_0556),
+        IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR));
+    gAppIconLegacySmall = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_LEGACY_0556),
+        IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    gAppIconLarge = gAppIconStyle ? gAppIconValentineLarge : gAppIconLegacyLarge;
+    gAppIconSmall = gAppIconStyle ? gAppIconValentineSmall : gAppIconLegacySmall;
+    if (!gAppIconLarge) gAppIconLarge = gAppIconValentineLarge ? gAppIconValentineLarge : LoadIconW(nullptr, IDI_APPLICATION);
+    if (!gAppIconSmall) gAppIconSmall = gAppIconLarge;
+    wc.hIcon = gAppIconLarge;
+    wc.hIconSm = gAppIconSmall;
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"VRCClassicMainWindow"; wc.style = 0;
     if (!RegisterClassExW(&wc)) return 1;
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"VRC Classic", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -11818,6 +13986,18 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     ShowWindow(hwnd, show); UpdateWindow(hwnd);
     MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     const int exitCode = static_cast<int>(msg.wParam);
+    HICON ownedIcons[] = {gAppIconValentineLarge, gAppIconValentineSmall,
+        gAppIconLegacyLarge, gAppIconLegacySmall};
+    for (size_t i = 0; i < std::size(ownedIcons); ++i) {
+        HICON icon = ownedIcons[i];
+        if (!icon) continue;
+        bool duplicate = false;
+        for (size_t j = 0; j < i; ++j) if (ownedIcons[j] == icon) { duplicate = true; break; }
+        if (!duplicate) DestroyIcon(icon);
+    }
+    gAppIconSmall = gAppIconLarge = nullptr;
+    gAppIconValentineLarge = gAppIconValentineSmall = nullptr;
+    gAppIconLegacyLarge = gAppIconLegacySmall = nullptr;
     Gdiplus::GdiplusShutdown(gdiplusToken);
     return exitCode;
 }

@@ -18,3 +18,20 @@ No separate license file was present at the upstream repository path queried
 for this build. This notice records provenance and does not claim ownership
 or grant additional rights; the original Windows icon artwork remains subject
 to its original rights.
+
+
+VALENTINE transfer artwork
+==========================
+
+The following rose-duotone PNGs are pixel-colour adaptations of the two
+Windows 98 ICO files listed above. Their silhouettes and pixel artwork are
+retained; only the colour palette was mapped to the VRC Classic VALENTINE
+rose palette:
+  - VALENTINE_TRANSFER_COMPUTER.png
+  - VALENTINE_TRANSFER_SERVER.png
+
+The original ICO files remain included unchanged. The recoloured variants do
+not change or extend the rights in the original Windows icon artwork.
+
+The VALENTINE application heart icon is derived from the heart bitmap
+embedded in the user-supplied VALENTINE.bin theme resource package.
