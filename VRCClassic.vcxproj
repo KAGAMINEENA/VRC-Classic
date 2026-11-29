@@ -61,6 +61,11 @@
   <ItemGroup><ResourceCompile Include="VRCClassic.rc" /></ItemGroup>
   <ItemGroup><ClInclude Include="TC\TCModule.h" /><ClInclude Include="TC\TCBioMarker.h" /><ClInclude Include="VRCClassicTheme.h" /><ClInclude Include="VRCClassicStorage.h" /><ClInclude Include="resource.h" /></ItemGroup>
   <ItemGroup><None Include="assets\VALENTINE.bin" /><None Include="assets\VALENTINE.original.res" /><None Include="assets\VALENTINE_WATERMARK.png" /><None Include="assets\VALENTINE_BUTTON.png" /><None Include="assets\VALENTINE_MENU.png" /><None Include="assets\VALENTINE_HEADER.png" /><None Include="assets\valentine_app.ico" /><None Include="assets\valentine_app_0556.ico" /><None Include="assets\valentine_app_preview.png" /><None Include="assets\VALENTINE_TRANSFER_COMPUTER.png" /><None Include="assets\VALENTINE_TRANSFER_SERVER.png" /><None Include="assets\VALENTINE_ASSETS_PREVIEW.jpg" /></ItemGroup>
+<ItemGroup>
+    <None Include="assets\skins\XMAS2008BLUE.bin" /><None Include="assets\skins\PUMPKIN.bin" /><None Include="assets\skins\SUMMER2008.bin" /><None Include="assets\skins\SPRINGTIME.bin" /><None Include="assets\skins\MONEYTWINS.bin" /><None Include="assets\skins\DARKSIDE.bin" /><None Include="assets\skins\OFFICE2007PINK.bin" /><None Include="assets\skins\CARAMEL.bin" />
+    <None Include="assets\skins\XMAS2008BLUE_16.png" /><None Include="assets\skins\XMAS2008BLUE_48.png" /><None Include="assets\skins\PUMPKIN_16.png" /><None Include="assets\skins\PUMPKIN_48.png" /><None Include="assets\skins\SUMMER2008_16.png" /><None Include="assets\skins\SUMMER2008_48.png" /><None Include="assets\skins\SPRINGTIME_16.png" /><None Include="assets\skins\SPRINGTIME_48.png" /><None Include="assets\skins\MONEYTWINS_16.png" /><None Include="assets\skins\MONEYTWINS_48.png" /><None Include="assets\skins\DARKSIDE_16.png" /><None Include="assets\skins\DARKSIDE_48.png" /><None Include="assets\skins\OFFICE2007PINK_16.png" /><None Include="assets\skins\OFFICE2007PINK_48.png" /><None Include="assets\skins\CARAMEL_16.png" /><None Include="assets\skins\CARAMEL_48.png" />
+    <None Include="assets\skins\XMAS2008BLUE.ico" /><None Include="assets\skins\PUMPKIN.ico" /><None Include="assets\skins\SUMMER2008.ico" /><None Include="assets\skins\SPRINGTIME.ico" /><None Include="assets\skins\MONEYTWINS.ico" /><None Include="assets\skins\DARKSIDE.ico" /><None Include="assets\skins\OFFICE2007PINK.ico" /><None Include="assets\skins\CARAMEL.ico" /><None Include="assets\birthday_cake.ico" />
+</ItemGroup>
   <ItemGroup>
     <Content Include="assets\w98_computer_win.ico"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
     <Content Include="assets\w98_server_to_desktop.ico"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
@@ -79,6 +84,17 @@
     <Content Include="TC\sounds\message_error.wav"><Link>TC\sounds\message_error.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
     <Content Include="TC\sounds\incoming_call.wav"><Link>TC\sounds\incoming_call.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
     <Content Include="TC\sounds\outgoing_call.wav"><Link>TC\sounds\outgoing_call.wav</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
+      <None Include="assets\skins\XMAS2008BLUE_ART.png" /><None Include="assets\skins\XMAS2008BLUE_BUTTONS.png" /><None Include="assets\skins\PUMPKIN_ART.png" /><None Include="assets\skins\PUMPKIN_BUTTONS.png" /><None Include="assets\skins\SUMMER2008_ART.png" /><None Include="assets\skins\SUMMER2008_BUTTONS.png" /><None Include="assets\skins\SPRINGTIME_ART.png" /><None Include="assets\skins\SPRINGTIME_BUTTONS.png" /><None Include="assets\skins\MONEYTWINS_ART.png" /><None Include="assets\skins\MONEYTWINS_BUTTONS.png" /><None Include="assets\skins\DARKSIDE_ART.png" /><None Include="assets\skins\DARKSIDE_BUTTONS.png" /><None Include="assets\skins\OFFICE2007PINK_ART.png" /><None Include="assets\skins\OFFICE2007PINK_BUTTONS.png" /><None Include="assets\skins\CARAMEL_ART.png" /><None Include="assets\skins\CARAMEL_BUTTONS.png" />
+      <None Include="assets\skins\XMAS2008BLUE_CHROME_HEADER.png" /><None Include="assets\skins\XMAS2008BLUE_CHROME_MENU.png" />
+      <None Include="assets\skins\PUMPKIN_CHROME_HEADER.png" /><None Include="assets\skins\PUMPKIN_CHROME_MENU.png" />
+      <None Include="assets\skins\SUMMER2008_CHROME_HEADER.png" /><None Include="assets\skins\SUMMER2008_CHROME_MENU.png" />
+      <None Include="assets\skins\SPRINGTIME_CHROME_HEADER.png" /><None Include="assets\skins\SPRINGTIME_CHROME_MENU.png" />
+      <None Include="assets\skins\MONEYTWINS_CHROME_HEADER.png" /><None Include="assets\skins\MONEYTWINS_CHROME_MENU.png" />
+      <None Include="assets\skins\DARKSIDE_CHROME_HEADER.png" /><None Include="assets\skins\DARKSIDE_CHROME_MENU.png" />
+      <None Include="assets\skins\CARAMEL_CHROME_HEADER.png" /><None Include="assets\skins\CARAMEL_CHROME_MENU.png" />
+      <None Include="assets\skins\IMPORTED_CHROME_PREVIEW.jpg" />
+      <None Include="assets\skins\PUMPKIN_ART_PREVIEW.jpg" />
+      <None Include="assets\skins\CARAMEL_ART_PREVIEW.jpg" />
   </ItemGroup>
   <Target Name="BuildIntegratedToxCore" BeforeTargets="PrepareForBuild" Condition="'$(TC_WITH_TOXCORE)'=='true'">
     <Error Condition="'$(VCPKG_ROOT)'!='' and !Exists('$(VcpkgRootResolved)\scripts\buildsystems\vcpkg.cmake')" Text="VCPKG_ROOT is set, but it does not contain scripts\buildsystems\vcpkg.cmake. Correct VCPKG_ROOT or clear it to use the automatic LocalAppData installation." />

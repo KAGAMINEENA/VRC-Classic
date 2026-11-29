@@ -2154,7 +2154,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 } // namespace
 
 extern "C" void VRCClassicTC_SetTheme(int themeId) {
-    gThemeId = themeId == VRC_THEME_VALENTINE ? VRC_THEME_VALENTINE : VRC_THEME_CLASSIC;
+    gThemeId = VrcClassicIsThemeIdValid(themeId) ? themeId : VRC_THEME_CLASSIC;
     const VrcThemePalette palette = VrcClassicGetThemePalette(gThemeId);
     if (gThemeWindowBrush) DeleteObject(gThemeWindowBrush);
     if (gThemeSurfaceBrush) DeleteObject(gThemeSurfaceBrush);
@@ -2166,7 +2166,7 @@ extern "C" void VRCClassicTC_SetTheme(int themeId) {
             SetWindowTheme(child, enable ? L"" : nullptr, enable ? L"" : nullptr);
             InvalidateRect(child, nullptr, TRUE);
             return TRUE;
-        }, gThemeId == VRC_THEME_VALENTINE ? TRUE : FALSE);
+        }, VrcClassicIsCustomTheme(gThemeId) ? TRUE : FALSE);
         VRCClassicApplyThemeToControls(gMain, gThemeId);
     }
 }
@@ -2225,7 +2225,7 @@ extern "C" HWND VRCClassicTC_CreatePage(HWND parent, HINSTANCE instance, HFONT h
         HWND page = CreateWindowExW(WS_EX_CONTROLPARENT, kClassName, L"",
             WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0, 0, 0, 0, parent, nullptr, gModuleInstance, nullptr);
-        if (page && gThemeId == VRC_THEME_VALENTINE) VRCClassicApplyThemeToControls(page, gThemeId);
+        if (page && VrcClassicIsCustomTheme(gThemeId)) VRCClassicApplyThemeToControls(page, gThemeId);
         return page;
     } catch (...) {
         return nullptr;
