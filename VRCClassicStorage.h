@@ -34,7 +34,7 @@ inline bool VrcClassicEnsureStorageDirectory(const std::wstring& path, DWORD* er
 }
 
 inline bool VrcClassicProbeStorageDirectory(const std::wstring& path, DWORD* errorOut = nullptr) {
-    const std::wstring probe = path + L"\\.vrcclassic-write-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetCurrentThreadId()) + L"-" + std::to_wstring(GetTickCount()) + L".tmp";
+    const std::wstring probe = path + L"\\.vrcclassic-write-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetCurrentThreadId()) + L"-" + std::to_wstring(GetTickCount64()) + L".tmp";
     HANDLE file = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
         FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_HIDDEN, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -69,9 +69,9 @@ inline bool VrcClassicTryStorageRoot(const std::wstring& base, const std::wstrin
     return true;
 }
 
-// Host and TC module must always resolve the same persistent writable account
-// folder. Never use TEMP for the Bio write guard: cleanup could erase it and
-// permit a duplicate Bio marker after a restart.
+// ホスト側と TC モジュール側で、同じ書き込み可能なアカウント保存先を使う。
+// Bio の重複防止情報を TEMP に置かない。掃除で消えてしまうと、
+// 再起動後に同じ Bio マーカーをもう一度書き込むことになる。
 inline bool VrcClassicGetWritableTcAccountDirectory(const std::wstring& account,
     std::wstring& accountDirectory, DWORD* errorOut = nullptr) {
     DWORD localError = ERROR_PATH_NOT_FOUND;
@@ -79,8 +79,8 @@ inline bool VrcClassicGetWritableTcAccountDirectory(const std::wstring& account,
     if (SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localAppData) == S_OK && localAppData[0]) {
         if (VrcClassicTryStorageRoot(localAppData, account, accountDirectory, &localError)) return true;
     }
-    // A persistent profile-root fallback is preferable to TEMP because the
-    // Bio duplicate guard must survive restarts and disk cleanup.
+    // TEMP よりも、ユーザープロファイル内の永続領域をフォールバック先にする。
+    // Bio の重複防止情報は再起動やディスク整理の後も残っていなければならない。
     DWORD profileError = ERROR_PATH_NOT_FOUND;
     wchar_t profilePath[MAX_PATH]{};
     if (SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, SHGFP_TYPE_CURRENT, profilePath) == S_OK && profilePath[0]) {

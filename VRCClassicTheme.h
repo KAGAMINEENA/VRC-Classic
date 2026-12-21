@@ -15,7 +15,9 @@ enum VrcClassicThemeId {
     VRC_THEME_DARKSIDE = 7,
     VRC_THEME_OFFICE2007PINK = 8,
     VRC_THEME_CARAMEL = 9,
-    VRC_THEME_COUNT = 10
+    VRC_THEME_NANASAKI = 10,
+    VRC_THEME_XMAS_SP = 11, // 隠し季節テーマ。WindowsUI のレイアウトに、Classic 風の季節飾りを合わせる。
+    VRC_THEME_COUNT = 12
 };
 
 inline bool VrcClassicIsThemeIdValid(int themeId) {
@@ -37,6 +39,8 @@ inline const wchar_t* VrcClassicThemeName(int themeId) {
     case VRC_THEME_DARKSIDE: return L"DARKSIDE";
     case VRC_THEME_OFFICE2007PINK: return L"OFFICE2007PINK";
     case VRC_THEME_CARAMEL: return L"CARAMEL";
+    case VRC_THEME_NANASAKI: return L"✙747✙";
+    case VRC_THEME_XMAS_SP: return L"XMAS.SP";
     default: return L"WindowsUI";
     }
 }
@@ -84,9 +88,11 @@ inline VrcThemePalette VrcClassicGetThemePalette(int themeId) {
             RGB(76,139,204), RGB(8,32,62), RGB(128,171,215), RGB(198,222,246), RGB(236,244,251),
             RGB(147,166,187), RGB(185,215,244), RGB(28,57,89) };
     case VRC_THEME_DARKSIDE:
-        return { RGB(36,37,40), RGB(53,54,58), RGB(68,69,73), RGB(250,248,240), RGB(220,216,201),
-            RGB(125,104,48), RGB(255,255,255), RGB(118,112,92), RGB(190,169,105), RGB(72,73,78),
-            RGB(198,194,180), RGB(104,91,50), RGB(255,248,222) };
+        // チャコールとアンティークゴールドの雰囲気は残しつつ、補助文字や枠の明るさを上げる。
+        // 薄いラベル、無効状態のコントロール、情報量の多いプロフィール行を読みやすくするため。
+        return { RGB(27,28,32), RGB(43,44,49), RGB(59,60,66), RGB(255,255,250), RGB(247,244,233),
+            RGB(105,84,38), RGB(255,255,250), RGB(153,145,122), RGB(245,211,132), RGB(68,69,75),
+            RGB(238,235,224), RGB(194,158,78), RGB(24,21,14) };
     case VRC_THEME_OFFICE2007PINK:
         return { RGB(249,236,243), RGB(255,250,253), RGB(246,226,237), RGB(85,55,72), RGB(143,108,130),
             RGB(205,151,181), RGB(91,54,78), RGB(188,143,169), RGB(242,210,229), RGB(246,236,242),
@@ -95,6 +101,19 @@ inline VrcThemePalette VrcClassicGetThemePalette(int themeId) {
         return { RGB(244,237,219), RGB(255,252,241), RGB(241,231,207), RGB(80,66,47), RGB(105,86,58),
             RGB(198,165,100), RGB(63,45,22), RGB(179,155,115), RGB(231,211,166), RGB(245,240,226),
             RGB(163,151,129), RGB(226,206,157), RGB(75,56,30) };
+    case VRC_THEME_XMAS_SP:
+        // 深い常緑色のデスクトップ、ろうそくのような暖かい文字色、アンティーク真鍮の
+        // 枠、ベルベットレッドの選択色。作業領域全体は暗めに保つ。
+        return { RGB(16,31,24), RGB(25,43,33), RGB(34,55,41), RGB(248,241,218), RGB(202,194,164),
+            RGB(7,56,34), RGB(255,224,151), RGB(139,100,47), RGB(231,190,96), RGB(42,49,39),
+            RGB(168,159,130), RGB(126,20,34), RGB(255,239,196) };
+    case VRC_THEME_NANASAKI:
+        // NEEDY GIRL OVERDOSE を思わせる疑似デスクトップ配色。ラベンダー／ピンクの
+        // ウィンドウ、深い紫の枠、強いマゼンタ、シアンのフォーカス表示。
+        // Win32 コントロール自体はそのまま使い、色と状態の見た目だけを変える。
+        return { RGB(239,216,249), RGB(255,247,255), RGB(247,216,244), RGB(47,13,72), RGB(91,45,116),
+            RGB(250,91,193), RGB(55,14,78), RGB(105,43,143), RGB(31,211,242), RGB(232,215,239),
+            RGB(122,99,137), RGB(255,76,184), RGB(47,13,72) };
     default:
         return {
             GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_BTNFACE),

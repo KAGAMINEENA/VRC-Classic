@@ -8,30 +8,43 @@
   "configurePresets": [
     {
       "name": "vs2019-x64",
-      "displayName": "VRC Classic + TC + ToxCore (VS 2019 x64)",
+      "displayName": "VRC Classic base build (VS 2019 x64; TC/GC excluded)",
       "generator": "Visual Studio 16 2019",
       "architecture": "x64",
       "toolset": "v142",
       "binaryDir": "${sourceDir}/out/build/${presetName}",
       "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
       "cacheVariables": {
-        "VRC_ENABLE_TOXCORE": "ON",
-        "VRC_TOXCORE_TAG": "v0.2.25",
+        "VRC_ENABLE_TC_T": "OFF",
+        "VRC_ENABLE_GC_K_WEBVIEW2": "OFF",
         "VCPKG_TARGET_TRIPLET": "x64-windows-static-md",
         "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/triplets",
-        "VCPKG_PLATFORM_TOOLSET": "v142"
+        "VCPKG_PLATFORM_TOOLSET": "v142",
+        "VRC_ENABLE_TC_E": "OFF",
+        "VRC_ENABLE_GC_K": "OFF",
+        "VRC_ENABLE_GC_D": "OFF",
+        "VRC_ENABLE_GC_B": "OFF"
       }
     },
     {
-      "name": "vs2019-x64-ui-only",
-      "displayName": "VRC Classic + embedded TC UI (no Tox networking)",
+      "name": "vs2019-x64-full",
+      "displayName": "VRC Classic with TC-T + GC-K (VS 2019 x64)",
       "generator": "Visual Studio 16 2019",
       "architecture": "x64",
       "toolset": "v142",
       "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
       "cacheVariables": {
-        "VRC_ENABLE_TOXCORE": "OFF",
-        "VCPKG_TARGET_TRIPLET": "x64-windows-static-md"
+        "VRC_ENABLE_TC_T": "ON",
+        "VRC_ENABLE_GC_K_WEBVIEW2": "ON",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-md",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/triplets",
+        "VCPKG_PLATFORM_TOOLSET": "v142",
+        "VRC_ENABLE_TC_E": "OFF",
+        "VRC_ENABLE_GC_K": "ON",
+        "VRC_ENABLE_GC_D": "OFF",
+        "VRC_ENABLE_GC_B": "OFF",
+        "VRC_TOXCORE_TAG": "v0.2.25"
       }
     }
   ],
@@ -42,8 +55,8 @@
       "configuration": "Release"
     },
     {
-      "name": "release-x64-ui-only",
-      "configurePreset": "vs2019-x64-ui-only",
+      "name": "release-x64-full",
+      "configurePreset": "vs2019-x64-full",
       "configuration": "Release"
     }
   ]

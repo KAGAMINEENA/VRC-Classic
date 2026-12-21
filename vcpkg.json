@@ -1,12 +1,24 @@
 {
   "name": "vrc-classic",
-  "version-string": "0.6.4",
-  "dependencies": [
-    "libsodium",
-    {
-      "name": "pkgconf",
-      "host": true
+  "version-string": "0.6.76",
+  "dependencies": [],
+  "features": {
+    "tc-t": {
+      "description": "TC-T transport dependencies (TokTok c-toxcore)",
+      "dependencies": [
+        "libsodium",
+        {
+          "name": "pkgconf",
+          "host": true
+        },
+        "pthreads"
+      ]
     },
-    "pthreads"
-  ]
+    "gc-k-webview2": {
+      "description": "Microsoft WebView2 SDK for the GC-K embedded official KOOK WebApp host",
+      "dependencies": [
+        "webview2-sdk"
+      ]
+    }
+  }
 }
