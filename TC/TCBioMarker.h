@@ -4,9 +4,9 @@
 #include <cwctype>
 #include <string>
 
-// One shared parser is used by the host-side VRChat API scanner and the
-// embedded TC UI. Keep compatibility rules in one place so the two paths
-// cannot disagree about whether a Bio already contains a marker.
+// ホスト側の VRChat API スキャンと、埋め込み TC 画面の両方で使う共通パーサー。
+// 互換ルールをここへまとめ、どちらの経路でも
+// Bio にマーカーがあるかどうかの判断が食い違わないようにする。
 namespace VrcClassicTcBioMarker {
 
 inline bool equalInsensitive(wchar_t left, wchar_t right) {
@@ -23,9 +23,9 @@ inline bool isHexAddress(const std::wstring& value) {
 }
 
 inline std::wstring idFromMarker(const std::wstring& marker) {
-    // Current: <MNATC/<76 hex>/USR>
-    // Legacy:  <MNATC\<76 hex>\USR>
-    // Mixed separator variants are also accepted for robust migration.
+    // 現在の形式: <MNATC/<76桁の16進数>/USR>
+    // 旧形式: <MNATC\<76桁の16進数>\USR>
+    // 移行時のため、区切り文字が混在した形式も受け付ける。
     if (marker.size() != 88) return L"";
     const wchar_t prefix[] = L"<MNATC";
     for (size_t i = 0; i < 6; ++i)
@@ -59,4 +59,4 @@ inline bool findId(const std::wstring& bio, std::wstring& idOut) {
     return false;
 }
 
-} // namespace VrcClassicTcBioMarker
+} // 名前空間 VrcClassicTcBioMarker の終わり。

@@ -17,9 +17,9 @@ if(MSVC)
   set(MSVC_STATIC_SODIUM ON CACHE BOOL "" FORCE)
 endif()
 
-# vcpkg installs pkgconf as a host tool, but CMake's FindPkgConfig does not
-# reliably discover it from the manifest installation on every Windows setup.
-# Point FindPkgConfig at the exact host executable and expose target .pc files.
+# vcpkg はホスト用ツールとして pkgconf を入れるが、CMake の FindPkgConfig が
+# Windows 環境によっては manifest のインストール先から正しく見つけられない。
+# ホスト側の実行ファイルを明示し、ターゲット側の .pc ファイルも参照できるようにする。
 if(WIN32 AND VCPKG_INSTALLED_DIR)
   if(NOT VCPKG_HOST_TRIPLET)
     set(VCPKG_HOST_TRIPLET "x64-windows")
@@ -53,9 +53,9 @@ if(WIN32 AND VCPKG_INSTALLED_DIR)
   message(STATUS "Using vcpkg pkg-config paths for ${VCPKG_TARGET_TRIPLET}")
 endif()
 
-# c-toxcore v0.2.25 includes <pthread.h> even on MSVC.  The vcpkg
-# pthreads port supplies PThreads4W; load its imported target before the
-# upstream CMake project performs its dependency checks.
+# c-toxcore v0.2.25 は MSVC でも <pthread.h> を読み込む。vcpkg の
+# pthreads ポートが PThreads4W を提供するので、上流の CMake が依存関係を調べる前に
+# インポート済みターゲットを読み込んでおく。
 if(WIN32)
   find_package(PThreads4W CONFIG REQUIRED)
   if(NOT TARGET PThreads4W::PThreads4W)
@@ -64,7 +64,7 @@ if(WIN32)
   message(STATUS "Using PThreads4W headers and library from vcpkg.")
 endif()
 
-# Keep the TC API pinned even when this build directory contains an older cache.
+# ビルドディレクトリに古いキャッシュが残っていても、TC の API バージョンは固定する。
 set(VRC_TOXCORE_TAG "v0.2.25" CACHE STRING "TokTok/c-toxcore release tag" FORCE)
 FetchContent_Declare(vrc_toxcore_025
   GIT_REPOSITORY https://github.com/TokTok/c-toxcore.git
@@ -73,8 +73,8 @@ FetchContent_Declare(vrc_toxcore_025
   GIT_SUBMODULES_RECURSE TRUE)
 FetchContent_MakeAvailable(vrc_toxcore_025)
 
-# Verify that the downloaded header actually exposes the API version expected
-# by TC. A separate FetchContent key avoids reusing older cached checkouts.
+# ダウンロードしたヘッダーが、TC の想定する API バージョンを
+# 本当に公開しているか確認する。FetchContent のキーも分けて、古いキャッシュを使い回さない。
 set(_vrc_tox_header "${vrc_toxcore_025_SOURCE_DIR}/toxcore/tox.h")
 if(NOT EXISTS "${_vrc_tox_header}")
   message(FATAL_ERROR "Fetched c-toxcore header was not found: ${_vrc_tox_header}")

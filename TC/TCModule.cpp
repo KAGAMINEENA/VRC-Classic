@@ -1,5 +1,3 @@
-#define UNICODE
-#define _UNICODE
 #define WINVER 0x0601
 #define _WIN32_WINNT 0x0601
 #define WIN32_LEAN_AND_MEAN
@@ -28,6 +26,7 @@
 #include <sstream>
 #include <algorithm>
 #include <memory>
+#include <new>
 #include <map>
 #include <set>
 #include <iterator>
@@ -46,10 +45,10 @@ extern "C" void VRCClassicPaintThemeBackground(HDC dc, const RECT* rc, int theme
 #else
 #include <tox/tox.h>
 #endif
-// Do not rely on the upstream function-like compatibility macro here.
-// MSVC toolchains have reported false negatives in this project despite the
-// fetched v0.2.25 header being correct. Compare the public version constants
-// directly, using the same compatibility rule as c-toxcore for the 0.x API.
+// ここでは上流の関数形式の互換マクロに頼らない。
+// このプロジェクトでは、取得した v0.2.25 のヘッダーが正しくても
+// MSVC が誤った判定を返したことがある。公開されているバージョン定数を直接比較し、
+// 0.x 系 API に対する c-toxcore と同じルールで判定する。
 #ifndef TOX_VERSION_MAJOR
 #error "TC could not read TOX_VERSION_MAJOR; check that TC_TOXCORE_SOURCE_TREE points to the fetched c-toxcore headers."
 #endif
@@ -81,7 +80,7 @@ constexpr UINT WM_TC_EVENT = WM_APP + 41;
 constexpr int IDC_TAB = 1001, IDC_LOG = 1002, IDC_INPUT = 1003, IDC_SEND = 1004;
 constexpr int IDC_FRIEND_ID = 1005, IDC_ADD_FRIEND = 1006, IDC_FRIENDS = 1007;
 constexpr int IDC_GROUP_ID = 1008, IDC_JOIN_GROUP = 1009, IDC_CREATE_GROUP = 1010, IDC_GROUPS = 1011;
-constexpr int IDC_TOX_ID = 1012, IDC_COPY_ID = 1013, IDC_STATUS = 1014, IDC_CALL = 1015, IDC_SOUND_SETTINGS = 1016;
+constexpr int IDC_TC_T_ID = 1012, IDC_COPY_ID = 1013, IDC_STATUS = 1014, IDC_CALL = 1015, IDC_SOUND_SETTINGS = 1016;
 constexpr int IDC_BIO_STATUS = 1017, IDC_BIO_PREVIEW = 1018, IDC_BIO_CHECK_ADD = 1019;
 constexpr int IDC_BIO_OPEN = 1020, IDC_BIO_COPY = 1021, IDC_BIO_DISABLE = 1022;
 constexpr int IDC_REMOVE_FRIEND = 1023, IDC_SCAN_NOW = 1026, IDC_CHAT_TITLE = 1027;
@@ -121,9 +120,9 @@ bool gBioWarningShown = false;
 bool gBioInitialAppendPromptShown = false;
 
 struct UiEvent { int type = 0; std::wstring text; uint32_t id = 0; std::wstring extra; };
-// Protect the child-page HWND shared by the UI thread and the Tox worker.
-// PostMessage is asynchronous, so holding this lock only covers the handle
-// snapshot + enqueue operation and never blocks on the UI thread.
+// UI スレッドと Tox ワーカーで共有する、子ページ HWND を保護する。
+// PostMessage は非同期なので、このロックを保持するのは HWND の取得と
+// キュー投入の間だけ。UI スレッドの処理待ちには使わない。
 std::mutex gEventMutex;
 
 void postEvent(int type, const std::wstring& text, uint32_t id = 0, const std::wstring& extra = L"") {
@@ -184,8 +183,8 @@ bool bioContainsAnyTcMarker(const std::wstring& bio) {
 }
 
 bool endsWithBioMarkerLine(const std::wstring& bio, const std::wstring&) {
-    // Existing valid markers take precedence, regardless of whether they match
-    // the current local Tox identity. Never append a second marker blindly.
+    // すでに有効なマーカーがあれば、現在のローカル Tox ID と一致するかに関係なく優先する。
+    // 確認せずに2つ目を追加しない。
     return bioContainsAnyTcMarker(bio);
 }
 
@@ -225,7 +224,7 @@ void updateBioPanel() {
         return;
     }
     if (gBioCheckAdd) EnableWindow(gBioCheckAdd, TRUE);
-    const size_t used = gCurrentBio.size(); // UTF-16 code units, matching Windows/JS string length semantics.
+    const size_t used = gCurrentBio.size(); // Windows / JavaScript の文字列長と同じく、UTF-16 のコード単位で数える。
     const std::wstring existingTcId = findTcMarkerIdInBio(gCurrentBio);
     if (!existingTcId.empty()) {
         const std::wstring note = existingTcId == toxIdFromBioMarker(gBioMarker)
@@ -273,8 +272,8 @@ bool persistBioDetectionDisabled(bool disabled) {
 }
 
 void appendLog(const std::wstring& message) {
-    // Operational messages belong in the status line; never mix them into a
-    // conversation transcript where they could be mistaken for chat content.
+    // 動作上のメッセージはステータス行へ出す。
+    // 会話ログに混ぜると、チャット本文と勘違いされてしまう。
     if (gStatus) SetWindowTextW(gStatus, message.c_str());
 }
 
@@ -352,15 +351,15 @@ void migrateLegacyTcFiles(const std::wstring& localAccountDir, const std::wstrin
     const std::wstring pattern = legacyDir + L"\\*";
     WIN32_FIND_DATAW findData{};
     HANDLE find = FindFirstFileW(pattern.c_str(), &findData);
-    if (find == INVALID_HANDLE_VALUE) return; // no prior data, or old Roaming tree is inaccessible
+    if (find == INVALID_HANDLE_VALUE) return; // 保存データがまだない、または古い Roaming 側へアクセスできない場合。
     do {
         if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (findData.cFileName[0] == L'.') continue;
         const std::wstring source = legacyDir + L"\\" + findData.cFileName;
         const std::wstring destination = localAccountDir + L"\\" + findData.cFileName;
         if (GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
-        // Copy without replacing anything already written by the newer host.
-        // The old files remain intact as a rollback copy.
+        // 新しいホスト側ですでに書かれた内容は上書きしない。
+        // 古いファイルはロールバック用にそのまま残す。
         if (CopyFileW(source.c_str(), destination.c_str(), TRUE)) {
             const DWORD copiedAttributes = GetFileAttributesW(destination.c_str());
             if (copiedAttributes != INVALID_FILE_ATTRIBUTES && (copiedAttributes & FILE_ATTRIBUTE_READONLY))
@@ -389,8 +388,8 @@ bool initializePaths(std::wstring* errorOut = nullptr) {
     gTcSettingsPath = gDataDirectory + L"\\tc-settings.ini";
     gFriendLinksPath = gDataDirectory + L"\\friend-links.ini";
 
-    // Import existing data only when it does not yet exist in the resolved
-    // writable location. This also migrates old Roaming AppData files.
+    // 移行先にデータがない場合だけ、既存データを取り込む。
+    // 以前の Roaming AppData にあるファイルもここで移行する。
     migrateLegacyTcFiles(gDataDirectory, component);
 
     const DWORD attributes = GetFileAttributesW(gBioSettingsPath.c_str());
@@ -787,8 +786,8 @@ void registerGroup(Tox* tox, Tox_Group_Number number) {
 }
 
 void bioScanWorker() {
-    // Periodic scans run off the UI and Tox iteration threads. Manual requests
-    // wake the same worker even when periodic discovery is disabled.
+    // 定期スキャンは UI スレッドや Tox の反復処理とは別に動かす。
+    // 自動検出を無効にしていても、手動要求が来たら同じワーカーを起こす。
     while (!gStopBioScan.load()) {
         gTcSettingsChanged.store(false);
         const bool manual = gManualScanRequested.exchange(false);
@@ -798,49 +797,58 @@ void bioScanWorker() {
         bool retrySoon = false;
         if (manual || enabled) {
             postEvent(2, manual ? L"正在手動掃描 VRChat 好友的公開簡介……" : L"正在背景掃描 VRChat 好友的公開簡介……", 0);
-            wchar_t records[262144]{}; wchar_t error[2048]{};
-            const int count = VRCClassicHost_ScanFriendsForTc(gAccountId.c_str(), records,
-                static_cast<unsigned int>(std::size(records)), error, static_cast<unsigned int>(std::size(error)));
-            if (count >= 0) {
-                const std::string payload = narrowUtf8(records);
-                size_t payloadRecords = 0;
-                if (!payload.empty()) {
-                    payloadRecords = 1;
-                    for (char c : payload) if (c == '\n') ++payloadRecords;
-                }
-                if (count > 0 && (payload.empty() || payloadRecords != static_cast<size_t>(count))) {
-                    const std::wstring problem = L"好友 Bio 掃描找到 " + std::to_wstring(count) +
-                        L" 筆配對，但匯入資料只有 " + std::to_wstring(payloadRecords) + L" 筆；未送入 Tox，避免靜默遺漏。";
-                    appendScanDiagnostic(problem);
-                    postEvent(2, problem + L" 請提供 friend-bio-diagnostics.log。", 0);
-                } else {
-                    if (count > 0) {
-                        Command command; command.kind = Command::ImportDiscoveredFriends; command.text = payload;
-                        enqueue(std::move(command));
-                    }
-                    std::wstring summary = count == 0 ? L"VRChat 好友 Bio 掃描完成：沒有找到 TC 辨識碼。" :
-                        L"VRChat 好友 Bio 掃描完成：找到 " + std::to_wstring(count) +
-                        L" 筆候選，已排入 TC 核心實際新增；稍後會顯示新增／失敗數量。";
-                    if (error[0]) summary += L" " + std::wstring(error);
-                    const std::wstring diagnostic(error);
-                    const size_t apiFailurePos = diagnostic.find(L"API 失敗 ");
-                    bool apiFailures = false;
-                    if (apiFailurePos != std::wstring::npos) {
-                        const size_t digitPos = apiFailurePos + wcslen(L"API 失敗 ");
-                        apiFailures = digitPos >= diagnostic.size() || diagnostic[digitPos] != L'0' ||
-                            (digitPos + 1 < diagnostic.size() && diagnostic[digitPos + 1] >= L'0' && diagnostic[digitPos + 1] <= L'9');
-                    }
-                    if (apiFailures || diagnostic.find(L"端點有") != std::wstring::npos) retrySoon = true;
-                    appendScanDiagnostic(L"掃描摘要：" + std::wstring(error) +
-                        L"；候選=" + std::to_wstring(count) +
-                        L"；轉交 Tox 的資料列=" + std::to_wstring(payloadRecords));
-                    postEvent(2, summary, static_cast<uint32_t>(count));
-                }
-            } else {
+            // 512 KiB の出力バッファはヒープへ置く。確保には nothrow を使い、
+            // メモリ不足はワーカーからエラーとして返す。
+            // 確保例外でプロセス全体を終了させないため。
+            std::unique_ptr<wchar_t[]> records(new (std::nothrow) wchar_t[262144]{});
+            if (!records) {
                 retrySoon = true;
-                const std::wstring problem = L"VRChat 好友簡介掃描失敗：" + std::wstring(error);
-                appendScanDiagnostic(L"VRChat 好友 Bio 掃描失敗；詳細錯誤僅顯示於程式狀態列。");
-                postEvent(2, problem, 0);
+                postEvent(2, L"記憶體不足，無法配置好友 Bio 掃描緩衝區；稍後會自動重試。", 0);
+            } else {
+                wchar_t error[2048]{};
+                const int count = VRCClassicHost_ScanFriendsForTc(gAccountId.c_str(), records.get(),
+                    262144u, error, static_cast<unsigned int>(std::size(error)));
+                if (count >= 0) {
+                    const std::string payload = narrowUtf8(records.get());
+                    size_t payloadRecords = 0;
+                    if (!payload.empty()) {
+                        payloadRecords = 1;
+                        for (char c : payload) if (c == '\n') ++payloadRecords;
+                    }
+                    if (count > 0 && (payload.empty() || payloadRecords != static_cast<size_t>(count))) {
+                        const std::wstring problem = L"好友 Bio 掃描找到 " + std::to_wstring(count) +
+                            L" 筆配對，但匯入資料只有 " + std::to_wstring(payloadRecords) + L" 筆；未送入 Tox，避免靜默遺漏。";
+                        appendScanDiagnostic(problem);
+                        postEvent(2, problem + L" 請提供 friend-bio-diagnostics.log。", 0);
+                    } else {
+                        if (count > 0) {
+                            Command command; command.kind = Command::ImportDiscoveredFriends; command.text = payload;
+                            enqueue(std::move(command));
+                        }
+                        std::wstring summary = count == 0 ? L"VRChat 好友 Bio 掃描完成：沒有找到 TC 辨識碼。" :
+                            L"VRChat 好友 Bio 掃描完成：找到 " + std::to_wstring(count) +
+                            L" 筆候選，已排入 TC 核心實際新增；稍後會顯示新增／失敗數量。";
+                        if (error[0]) summary += L" " + std::wstring(error);
+                        const std::wstring diagnostic(error);
+                        const size_t apiFailurePos = diagnostic.find(L"API 失敗 ");
+                        bool apiFailures = false;
+                        if (apiFailurePos != std::wstring::npos) {
+                            const size_t digitPos = apiFailurePos + wcslen(L"API 失敗 ");
+                            apiFailures = digitPos >= diagnostic.size() || diagnostic[digitPos] != L'0' ||
+                                (digitPos + 1 < diagnostic.size() && diagnostic[digitPos + 1] >= L'0' && diagnostic[digitPos + 1] <= L'9');
+                        }
+                        if (apiFailures || diagnostic.find(L"端點有") != std::wstring::npos) retrySoon = true;
+                        appendScanDiagnostic(L"掃描摘要：" + std::wstring(error) +
+                            L"；候選=" + std::to_wstring(count) +
+                            L"；轉交 Tox 的資料列=" + std::to_wstring(payloadRecords));
+                        postEvent(2, summary, static_cast<uint32_t>(count));
+                    }
+                } else {
+                    retrySoon = true;
+                    const std::wstring problem = L"VRChat 好友簡介掃描失敗：" + std::wstring(error);
+                    appendScanDiagnostic(L"VRChat 好友 Bio 掃描失敗；詳細錯誤僅顯示於程式狀態列。");
+                    postEvent(2, problem, 0);
+                }
             }
         } else {
             postEvent(2, L"好友 Bio 背景掃描已停用；仍可按「立即掃描」手動尋找 TC 聯絡人。", 0);
@@ -880,8 +888,8 @@ void importDiscoveredFriends(Tox* tox, const std::string& payload) {
         if (address.size() != TOX_ADDRESS_SIZE * 2) { ++invalidRecords; continue; }
         uint8_t addressBytes[TOX_ADDRESS_SIZE]{};
         if (!parseHex(address, addressBytes)) { ++invalidRecords; continue; }
-        // A user's own TC ID may appear in a friend's copied Bio; never send
-        // a friend request to the local identity or create a self-link.
+        // 友達がコピーした Bio に自分の TC ID が入っている場合もある。
+        // ローカル ID へフレンド申請したり、自分自身へのリンクを作ったりしない。
         if (memcmp(addressBytes, selfAddress, TOX_PUBLIC_KEY_SIZE) == 0) { ++selfIdsSkipped; continue; }
         const std::string publicKey = bytesToHex(addressBytes, TOX_PUBLIC_KEY_SIZE);
         if (!processedPublicKeys.insert(publicKey).second) { ++duplicateIds; continue; }
@@ -898,9 +906,9 @@ void importDiscoveredFriends(Tox* tox, const std::string& payload) {
             continue;
         }
 
-        // Publishing a valid TC marker in a VRChat Bio is the opt-in signal.
-        // A matching VRC friend is therefore added automatically; the peer
-        // still has to accept the ordinary Tox friend request before chatting.
+        // VRChat の Bio に有効な TC マーカーがあることを、利用開始の意思表示として扱う。
+        // VRC のフレンドなら自動で追加対象にするが、チャットを始めるには
+        // 通常の Tox フレンド申請を相手が承認する必要がある。
         const uint8_t request[] = "VRC Classic TC via VRChat Bio";
         Tox_Err_Friend_Add addError{};
         const Tox_Friend_Number added = tox_friend_add(tox, addressBytes, request, sizeof(request) - 1, &addError);
@@ -1086,23 +1094,23 @@ void processCommand(Tox* tox, const Command& command) {
         break;
     }
     case Command::ReadBio: {
-        wchar_t bio[8192]{};
-        wchar_t error[1024]{};
-        const int ok = VRCClassicHost_ReadCurrentBio(gAccountId.c_str(), bio,
-            static_cast<unsigned int>(std::size(bio)), error, static_cast<unsigned int>(std::size(error)));
-        if (ok == 1) postEvent(8, bio, command.number);
-        else if (ok == 2) postEvent(8, bio, command.number | 0x40000000u, error);
-        else postEvent(8, L"", command.number | 0x80000000u, error);
+        std::vector<wchar_t> bio(8192, L'\0');
+        std::vector<wchar_t> error(1024, L'\0');
+        const int ok = VRCClassicHost_ReadCurrentBio(gAccountId.c_str(), bio.data(),
+            static_cast<unsigned int>(bio.size()), error.data(), static_cast<unsigned int>(error.size()));
+        if (ok == 1) postEvent(8, bio.data(), command.number);
+        else if (ok == 2) postEvent(8, bio.data(), command.number | 0x40000000u, error.data());
+        else postEvent(8, L"", command.number | 0x80000000u, error.data());
         break;
     }
     case Command::AppendBioMarker: {
-        wchar_t bio[8192]{};
-        wchar_t error[1024]{};
+        std::vector<wchar_t> bio(8192, L'\0');
+        std::vector<wchar_t> error(1024, L'\0');
         const std::wstring marker = widenUtf8(command.text);
-        const int result = VRCClassicHost_AppendBioMarker(gAccountId.c_str(), marker.c_str(), bio,
-            static_cast<unsigned int>(std::size(bio)), error, static_cast<unsigned int>(std::size(error)));
+        const int result = VRCClassicHost_AppendBioMarker(gAccountId.c_str(), marker.c_str(), bio.data(),
+            static_cast<unsigned int>(bio.size()), error.data(), static_cast<unsigned int>(error.size()));
         const uint32_t eventCode = result == 1 ? 1u : (result == 2 ? 2u : (result == 0 ? 0u : 3u));
-        postEvent(9, bio, eventCode, error);
+        postEvent(9, bio.data(), eventCode, error.data());
         break;
     }
     case Command::Stop: break;
@@ -1171,8 +1179,8 @@ void toxWorker() {
     postEvent(6, widenUtf8(bytesToHex(address, sizeof(address))));
     postEvent(1, exists ? L"已載入本機加密 TC 身分。" : L"已建立新的 TC 身分；請妥善備份 Windows 使用者設定檔。", 0);
 
-    // Bootstrap entries are community-operated public nodes; multiple nodes are
-    // used so TC does not rely on a single operator.
+    // ブートストラップ用ノードはコミュニティが運営する公開ノード。
+    // 複数のノードを使い、TC が特定の運営者ひとりに依存しないようにする。
     struct Node { const char* host; uint16_t port; const char* key; };
     const Node nodes[] = {
         {"tox.abilinski.com", 33445, "10C00EB250C3233E343E2AEBA07115A5C28920E9C8D29492F6D00B29049EDC7E"},
@@ -1204,8 +1212,8 @@ void toxWorker() {
                 activeGroupIds.push_back(bytesToHex(activeId, sizeof(activeId)));
         }
     }
-    // Group persistence is owned by TC instead of relying on c-toxcore's
-    // experimental group-savedata format. Rejoin missing public groups by ID.
+    // グループ情報の保存は TC 側で行う。c-toxcore の
+    // 実験的な group-savedata 形式には頼らず、ID から参加し直す。
     const std::string nick = narrowUtf8(gUsername.empty() ? L"VRC Classic TC" : gUsername);
     for (const std::string& savedId : readSavedGroupIds()) {
         if (std::find(activeGroupIds.begin(), activeGroupIds.end(), savedId) != activeGroupIds.end()) continue;
@@ -1235,8 +1243,8 @@ void toxWorker() {
         {
             std::unique_lock<std::mutex> lock(gCommandMutex);
             if (gCommands.empty()) {
-                // Woken immediately by UI commands or shutdown; otherwise poll Tox
-                // at the interval requested by the library.
+                // UI コマンドや終了要求が来たらすぐ起こす。それ以外はライブラリが指定した
+                // 間隔で Tox をポーリングする。
                 gCommandCv.wait_for(lock, std::chrono::milliseconds(waitMs), [] { return !gCommands.empty(); });
             }
             pending.swap(gCommands);
@@ -1257,9 +1265,9 @@ void toxWorker() {
 }
 
 #ifdef _MSC_VER
-// Keep SEH handling in a leaf helper without C++ objects that require stack
-// unwinding (MSVC C2712). C++ exceptions continue searching and are caught by
-// toxWorkerEntry's normal C++ handler below.
+// SEH 処理は、スタック巻き戻しが必要な C++ オブジェクトを持たない末端関数に置く。
+// MSVC C2712 を避けるため。C++ 例外はここで握りつぶさず、
+// 下にある toxWorkerEntry の通常の例外処理へ渡す。
 int toxStructuredExceptionFilter(unsigned int code) {
     constexpr unsigned int kCppExceptionCode = 0xE06D7363u;
     return code == kCppExceptionCode ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER;
@@ -1307,8 +1315,8 @@ void stopToxWorker() {
     gCommandCv.notify_all();
     if (gToxThread.joinable()) gToxThread.join();
     gThreadStarted.store(false);
-    // Never carry commands or friend-number mappings into another VRChat
-    // account's TC page. Tox friend numbers are local to one identity.
+    // VRChat の別アカウントへ、コマンドやフレンド番号の対応表を持ち越さない。
+    // Tox のフレンド番号は、ひとつの ID の中だけで有効。
     {
         std::lock_guard<std::mutex> lock(gCommandMutex);
         std::queue<Command> empty;
@@ -1318,6 +1326,23 @@ void stopToxWorker() {
         std::lock_guard<std::mutex> lock(gFriendKeyMutex);
         gFriendPublicKeys.clear();
     }
+}
+#endif
+
+#ifndef TC_WITH_TOXCORE
+// Keep the TC page shell buildable when the TC-T transport is excluded.
+// The removal action must remain unavailable without a live friend-key map.
+void setFriendRemovalAvailability() {
+    if (!gRemoveFriend) return;
+    ShowWindow(gRemoveFriend, SW_HIDE);
+    EnableWindow(gRemoveFriend, FALSE);
+}
+
+// Bio append events are produced by the TC-T worker. This fallback keeps the
+// shared UI handler linkable and reports the feature boundary if called.
+void queueBioAppend() {
+    appendLog(L"此建置未包含 ToxCore，無法更新 VRChat 個人簡介。");
+    if (gBioCheckAdd) EnableWindow(gBioCheckAdd, FALSE);
 }
 #endif
 
@@ -1424,15 +1449,15 @@ void addConversationLine(const std::wstring& key, const std::wstring& author, co
 
 void layoutControls(HWND hwnd) {
     RECT rc{}; GetClientRect(hwnd, &rc);
-    // RECT coordinates are LONG; convert the dimensions explicitly to int
-    // before calling std::max so MSVC does not have to deduce mixed template types.
+    // RECT の座標は LONG。幅と高さを明示的に int へ変換してから
+    // std::max に渡し、MSVC に異なる型の推論をさせない。
     const int width = (std::max)(0, static_cast<int>(rc.right - rc.left));
     const int height = (std::max)(0, static_cast<int>(rc.bottom - rc.top));
     const int margin = 10;
     const int available = (std::max)(1, width - margin * 2);
     const bool narrow = available < 660;
 
-    // Identity and Bio preview are separate rows. No control shares a rectangle.
+    // ID と Bio プレビューは別々の行に置く。コントロールの矩形は共有しない。
     const int copyW = 66, soundW = 88, gap = 6;
     if (available >= 540) {
         const int idW = (std::max)(120, available - copyW - soundW - gap * 2);
@@ -1471,8 +1496,8 @@ void layoutControls(HWND hwnd) {
     MoveWindow(gTab, margin, tabY, available, 27, TRUE);
     const int contentTop = tabY + 31;
 
-    // Footer controls are outside the list/transcript frames, preventing etched
-    // borders and GroupBox captions from crossing labels, buttons or edit boxes.
+    // 下部の操作部品は一覧／会話枠の外へ置く。
+    // 立体枠や GroupBox の見出しがラベル、ボタン、入力欄にかぶらないようにする。
     const int actionY = height - 91;
     const int entryY = height - 61;
     const int scanY = height - 29;
@@ -1528,9 +1553,9 @@ void layoutControls(HWND hwnd) {
 }
 void switchTab(int tab) {
     gActiveTab = tab;
-    // Returning to a conversation tab also marks the currently selected
-    // conversation as read; this covers the case where the selection itself
-    // did not change while the user visited the other tab.
+    // 会話タブへ戻ったときは、選択中の会話も既読にする。
+    // 別タブを開いている間に選択自体が変わっていなかった場合も、
+    // 未読表示が残らないようにする。
     if (tab == kTabPrivate && gFriends) {
         const LRESULT selected = SendMessageW(gFriends, LB_GETCURSEL, 0, 0);
         if (selected != LB_ERR) {
@@ -1550,7 +1575,7 @@ void switchTab(int tab) {
     const bool manualAddEnabled = GetPrivateProfileIntW(L"Advanced", L"ShowManualAdd", 0, gTcSettingsPath.c_str()) != 0;
     ShowWindow(gFriendId, priv && manualAddEnabled ? SW_SHOW : SW_HIDE);
     ShowWindow(gAddFriend, priv && manualAddEnabled ? SW_SHOW : SW_HIDE);
-    ShowWindow(gFriends, priv ? SW_SHOW : SW_HIDE);
+    if (gFriends) ShowWindow(gFriends, priv ? SW_SHOW : SW_HIDE);
     ShowWindow(gContactsLabel, priv ? SW_SHOW : SW_HIDE);
     ShowWindow(gRoomsLabel, priv ? SW_HIDE : SW_SHOW);
     setFriendRemovalAvailability();
@@ -1559,7 +1584,7 @@ void switchTab(int tab) {
     ShowWindow(gGroupId, priv ? SW_HIDE : SW_SHOW);
     ShowWindow(gJoinGroup, priv ? SW_HIDE : SW_SHOW);
     ShowWindow(gCreateGroup, priv ? SW_HIDE : SW_SHOW);
-    ShowWindow(gGroups, priv ? SW_HIDE : SW_SHOW);
+    if (gGroups) ShowWindow(gGroups, priv ? SW_HIDE : SW_SHOW);
     renderConversation();
 }
 
@@ -1705,7 +1730,7 @@ void showGroupContextMenu(HWND owner, LPARAM screenPoint) {
         Command command; command.kind = Command::LeaveGroup; command.number = number; enqueue(std::move(command));
     }
 }
-#endif // TC_WITH_TOXCORE
+#endif // TC_WITH_TOXCORE の設定範囲。
 
 void sendMessageFromUi() {
     const std::wstring text = readControl(gInput);
@@ -1756,38 +1781,38 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_CREATE: {
         { std::lock_guard<std::mutex> lock(gEventMutex); gMain = hwnd; }
         gFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        gToxId = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"TC ID：等待模組啟動……", WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_TOX_ID), nullptr, nullptr);
-        gCopyId = CreateWindowW(L"BUTTON", L"複製 ID", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_COPY_ID), nullptr, nullptr);
-        gSoundSettings = CreateWindowW(L"BUTTON", L"音效管理…", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_SOUND_SETTINGS), nullptr, nullptr);
-        gTab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_TAB), nullptr, nullptr);
+        gToxId = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"TC ID：等待模組啟動……", WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TC_T_ID)), nullptr, nullptr);
+        gCopyId = CreateWindowW(L"BUTTON", L"複製 ID", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_COPY_ID)), nullptr, nullptr);
+        gSoundSettings = CreateWindowW(L"BUTTON", L"音效管理…", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SOUND_SETTINGS)), nullptr, nullptr);
+        gTab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TAB)), nullptr, nullptr);
         TCITEMW item{}; item.mask = TCIF_TEXT; item.pszText = const_cast<LPWSTR>(L"私人聊天室"); TabCtrl_InsertItem(gTab, 0, &item);
         item.pszText = const_cast<LPWSTR>(L"公開聊天室／群組"); TabCtrl_InsertItem(gTab, 1, &item);
         gContactFrame = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDFRAME, 0,0,0,0, hwnd, nullptr, nullptr, nullptr);
         gChatFrame = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDFRAME, 0,0,0,0, hwnd, nullptr, nullptr, nullptr);
-        gLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_LOG), nullptr, nullptr);
-        gFriendId = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_FRIEND_ID), nullptr, nullptr);
-        gAddFriend = CreateWindowW(L"BUTTON", L"手動加入", WS_CHILD | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_ADD_FRIEND), nullptr, nullptr);
-        gFriends = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_HASSTRINGS | WS_VSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_FRIENDS), nullptr, nullptr);
-        gRemoveFriend = CreateWindowW(L"BUTTON", L"解除好友", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_REMOVE_FRIEND), nullptr, nullptr);
-        gScanNow = CreateWindowW(L"BUTTON", L"立即掃描 VRChat 好友 Bio", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_SCAN_NOW), nullptr, nullptr);
-        gChatTitle = CreateWindowW(L"STATIC", L"尚未選擇對話", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_CHAT_TITLE), nullptr, nullptr);
+        gLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LOG)), nullptr, nullptr);
+        gFriendId = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FRIEND_ID)), nullptr, nullptr);
+        gAddFriend = CreateWindowW(L"BUTTON", L"手動加入", WS_CHILD | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADD_FRIEND)), nullptr, nullptr);
+        gFriends = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_HASSTRINGS | WS_VSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FRIENDS)), nullptr, nullptr);
+        gRemoveFriend = CreateWindowW(L"BUTTON", L"解除好友", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_REMOVE_FRIEND)), nullptr, nullptr);
+        gScanNow = CreateWindowW(L"BUTTON", L"立即掃描 VRChat 好友 Bio", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SCAN_NOW)), nullptr, nullptr);
+        gChatTitle = CreateWindowW(L"STATIC", L"尚未選擇對話", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHAT_TITLE)), nullptr, nullptr);
         gContactsLabel = CreateWindowW(L"STATIC", L"聯絡人／私人對話（右鍵管理）", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, 0,0,0,0, hwnd, nullptr, nullptr, nullptr);
         gRoomsLabel = CreateWindowW(L"STATIC", L"公開聊天室／群組", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, 0,0,0,0, hwnd, nullptr, nullptr, nullptr);
-        gGroupId = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_GROUP_ID), nullptr, nullptr);
-        gJoinGroup = CreateWindowW(L"BUTTON", L"加入群組", WS_CHILD | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_JOIN_GROUP), nullptr, nullptr);
-        gCreateGroup = CreateWindowW(L"BUTTON", L"建立公開群組", WS_CHILD | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_CREATE_GROUP), nullptr, nullptr);
-        gGroups = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_TABSTOP | LBS_NOTIFY | LBS_HASSTRINGS | WS_VSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_GROUPS), nullptr, nullptr);
-        gInput = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_INPUT), nullptr, nullptr);
-        gSend = CreateWindowW(L"BUTTON", L"傳送", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_SEND), nullptr, nullptr);
-        gCall = CreateWindowW(L"BUTTON", L"電話功能尚未啟用", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_CALL), nullptr, nullptr);
+        gGroupId = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_GROUP_ID)), nullptr, nullptr);
+        gJoinGroup = CreateWindowW(L"BUTTON", L"加入群組", WS_CHILD | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_JOIN_GROUP)), nullptr, nullptr);
+        gCreateGroup = CreateWindowW(L"BUTTON", L"建立公開群組", WS_CHILD | WS_TABSTOP, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CREATE_GROUP)), nullptr, nullptr);
+        gGroups = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_TABSTOP | LBS_NOTIFY | LBS_HASSTRINGS | WS_VSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_GROUPS)), nullptr, nullptr);
+        gInput = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_INPUT)), nullptr, nullptr);
+        gSend = CreateWindowW(L"BUTTON", L"傳送", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SEND)), nullptr, nullptr);
+        gCall = CreateWindowW(L"BUTTON", L"電話功能尚未啟用", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CALL)), nullptr, nullptr);
         EnableWindow(gCall, FALSE);
-        gStatus = CreateWindowW(L"STATIC", L"TC 正在初始化……", WS_CHILD | WS_VISIBLE | SS_LEFT, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_STATUS), nullptr, nullptr);
-        gBioStatus = CreateWindowW(L"STATIC", L"VRChat 簡介：等待 TC ID 建立後檢查。", WS_CHILD | WS_VISIBLE | SS_LEFT, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_BIO_STATUS), nullptr, nullptr);
-        gBioPreview = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"尚未讀取 VRChat 個人簡介。", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_BIO_PREVIEW), nullptr, nullptr);
-        gBioCheckAdd = CreateWindowW(L"BUTTON", L"檢查並自動加入", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_BIO_CHECK_ADD), nullptr, nullptr);
-        gBioOpen = CreateWindowW(L"BUTTON", L"開啟 VRChat 簡介", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_BIO_OPEN), nullptr, nullptr);
-        gBioCopy = CreateWindowW(L"BUTTON", L"複製 TC 標記", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_BIO_COPY), nullptr, nullptr);
-        gBioDisable = CreateWindowW(L"BUTTON", L"停用簡介自動辨識（手動 TC ID 模式）", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(IDC_BIO_DISABLE), nullptr, nullptr);
+        gStatus = CreateWindowW(L"STATIC", L"TC 正在初始化……", WS_CHILD | WS_VISIBLE | SS_LEFT, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_STATUS)), nullptr, nullptr);
+        gBioStatus = CreateWindowW(L"STATIC", L"VRChat 簡介：等待 TC ID 建立後檢查。", WS_CHILD | WS_VISIBLE | SS_LEFT, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BIO_STATUS)), nullptr, nullptr);
+        gBioPreview = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"尚未讀取 VRChat 個人簡介。", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BIO_PREVIEW)), nullptr, nullptr);
+        gBioCheckAdd = CreateWindowW(L"BUTTON", L"檢查並自動加入", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BIO_CHECK_ADD)), nullptr, nullptr);
+        gBioOpen = CreateWindowW(L"BUTTON", L"開啟 VRChat 簡介", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BIO_OPEN)), nullptr, nullptr);
+        gBioCopy = CreateWindowW(L"BUTTON", L"複製 TC 標記", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BIO_COPY)), nullptr, nullptr);
+        gBioDisable = CreateWindowW(L"BUTTON", L"停用簡介自動辨識（手動 TC ID 模式）", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0,0,0,0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BIO_DISABLE)), nullptr, nullptr);
         gBioAutoDetectionDisabled = GetPrivateProfileIntW(L"ProfileLink", L"DisableBioDetection", 0, gBioSettingsPath.c_str()) != 0;
         SendMessageW(gBioDisable, BM_SETCHECK, gBioAutoDetectionDisabled ? BST_CHECKED : BST_UNCHECKED, 0);
         HWND controls[] = {gToxId,gCopyId,gSoundSettings,gTab,gLog,gFriendId,gAddFriend,gFriends,gGroupId,gJoinGroup,gCreateGroup,gGroups,gInput,gSend,gCall,gStatus,gBioStatus,gBioPreview,gBioCheckAdd,gBioOpen,gBioCopy,gBioDisable,gRemoveFriend,gScanNow,gChatTitle,gContactsLabel,gRoomsLabel,gContactFrame,gChatFrame};
@@ -2032,8 +2057,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 #endif
         }
         else if (event->type == 8) {
-            // A read that completes after the user disables Bio detection must not
-            // display an old warning or trigger any follow-up action.
+            // Bio 検出を無効にした後で読み取りが完了しても、
+            // 古い警告を表示したり、その後の処理を始めたりしない。
             if (gBioAutoDetectionDisabled) { updateBioPanel(); return 0; }
             EnableWindow(gBioCheckAdd, !gBioMarker.empty());
             if (event->id & 0x80000000u) {
@@ -2048,7 +2073,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 updateBioPanel();
                 SetWindowTextW(gBioStatus, event->extra.c_str());
                 appendLog(event->extra);
-                return 0; // Do not prompt or attempt another append on a stale GET.
+                return 0; // 古い GET 応答を見て、もう一度確認を出したり追記したりしない。
             }
             gCurrentBio = event->text;
             gBioLoaded = true;
@@ -2067,8 +2092,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     if (!gBioWarningShown || event->id == 1u)
                         showBioInsufficientSpaceChoice(hwnd, gCurrentBio);
                 } else if (event->id == 1u) {
-                    // The user's click is the explicit append request. This queues
-                    // a second server-side read and applies only if it still fits.
+                    // ユーザーが押した操作を明示的な追記要求として扱う。
+                    // サーバーをもう一度読み直し、まだ条件に合う場合だけ反映する。
                     SetWindowTextW(gBioStatus, L"空間足夠。正在再次讀取伺服器上的最新簡介，確認後自動追加 TC 辨識碼……");
                     EnableWindow(gBioCheckAdd, FALSE);
                     queueBioAppend();
@@ -2093,9 +2118,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 MessageBoxW(hwnd, L"已成功將 TC 辨識碼提交至 VRChat 個人簡介。原有簡介內容已保留，並已保存本機防重複紀錄。", L"VRC Classic — TC", MB_OK | MB_ICONINFORMATION);
             } else if (event->id == 2u) {
                 gCurrentBio = event->text; gBioLoaded = true; updateBioPanel();
-                const std::wstring message = event->extra.empty() ? L"VRChat 個人簡介原本已包含有效 TC 辨識碼，沒有重複寫入。" : event->extra;
-                SetWindowTextW(gBioStatus, message.c_str());
-                appendLog(message);
+                const std::wstring statusMessage = event->extra.empty() ? L"VRChat 個人簡介原本已包含有效 TC 辨識碼，沒有重複寫入。" : event->extra;
+                SetWindowTextW(gBioStatus, statusMessage.c_str());
+                appendLog(statusMessage);
             } else if (event->id == 0u) {
                 gCurrentBio = event->text; gBioLoaded = true; updateBioPanel();
                 appendLog(L"再次寫入前發現簡介空間已不足，未修改任何內容。");
@@ -2118,13 +2143,13 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
     case WM_CLOSE: ShowWindow(hwnd, SW_HIDE); return 0;
     case WM_DESTROY: {
-        // The TC view is a child page owned by VRC Classic. Never post WM_QUIT
-        // or create a second message loop from this embedded module.
+        // TC 画面は VRC Classic が所有する子ページ。
+        // 埋め込みモジュールから WM_QUIT を送ったり、2つ目のメッセージループを作ったりしない。
         HWND destroyedPage = nullptr;
         {
             std::lock_guard<std::mutex> lock(gEventMutex);
             destroyedPage = gMain;
-            gMain = nullptr; // Prevent the worker from posting more events.
+            gMain = nullptr; // ワーカーから新しいイベントを送らないようにする。
         }
 #ifdef TC_WITH_TOXCORE
         stopToxWorker();
@@ -2151,7 +2176,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-} // namespace
+} // 名前空間の終わり。
 
 extern "C" void VRCClassicTC_SetTheme(int themeId) {
     gThemeId = VrcClassicIsThemeIdValid(themeId) ? themeId : VRC_THEME_CLASSIC;
@@ -2240,9 +2265,9 @@ extern "C" int VRCClassicTC_GetIdentityId(wchar_t* idOut, unsigned int idCapacit
 
 extern "C" void VRCClassicTC_NotifySettingsChanged() {
 #ifdef TC_WITH_TOXCORE
-    // Disabling VRChat display names is a privacy action: remove previously
-    // persisted names immediately while retaining only the UserId/public-key
-    // mapping required for friend matching and opening the VRChat profile.
+    // VRChat の表示名を保存しない設定は、プライバシーに関わる操作。
+    // 以前保存した名前はすぐ消し、フレンド照合とプロフィールを開くために必要な
+    // UserId / 公開鍵の対応だけを残す。
     clearPersistedVrchatDisplayNames();
     setFriendRemovalAvailability();
     gTcSettingsChanged.store(true);
